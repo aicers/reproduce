@@ -1727,17 +1727,15 @@ dependencies = [
 
 [[package]]
 name = "review-protocol"
-version = "0.37.0"
-source = "git+https://github.com/aicers/review-protocol.git?tag=0.37.0#b0268eb62d59b19622b47bf0e803d50cc369fa68"
+version = "0.40.0"
+source = "git+https://github.com/aicers/review-protocol.git?tag=0.40.0#bf475939defbd781304e14155c4d2cfd12ae0974"
 dependencies = [
- "anyhow",
  "async-trait",
  "bincode 2.0.1",
  "ipnet",
  "jiff",
  "num_enum",
  "oinq",
- "quinn",
  "rustls",
  "rustls-pemfile",
  "semver",
@@ -2029,7 +2027,7 @@ version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
 dependencies = [
- "errno 0.3.15",
+ "errno 0.2.8",
  "libc",
 ]
 
