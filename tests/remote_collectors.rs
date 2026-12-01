@@ -2316,8 +2316,9 @@ mod journal {
         runtime.apply(journal_config(giganto.addr, &[])).await;
         wait_for_messages(&giganto, 1..=3).await;
         wait_for_cursor(&logs.state(), 3).await;
+        // Catch-up can deliver and checkpoint the entries before follow starts.
+        wait_for("journalctl follows", WAIT, || fake.args().len() == 2).await;
         let follow = fake.last_pid();
-        assert_eq!(fake.args().len(), 2);
 
         // The server stops the stream: journalctl is stopped while it is
         // down, and the new stream starts catch-up from the acknowledged
