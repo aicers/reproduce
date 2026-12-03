@@ -225,7 +225,7 @@ async fn configuration_stored_while_disconnected_is_applied_after_reconnect() ->
 async fn protocol_version_refusal_is_retried() -> Result<()> {
     let pki = Pki::new()?;
     let mut mock = Mock::start(&pki)?;
-    mock.set_version_req(">=0.55.0").await?;
+    mock.set_version_req(">=0.56.0").await?;
     let files = Files::new(&pki, &pki.client()?)?;
     let client = Running::start(mock.addr, &files.files)?;
 
