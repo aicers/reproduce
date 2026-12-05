@@ -6,6 +6,7 @@ Prepare the items below before running REproduce.
 
 - REproduce binary installed on the host that will read the input data.
 - Data store server compatible with the installed REproduce package.
+- REview 0.82.0 or higher for remote mode (protocol 0.55.0).
 - Network access from the REproduce host to the data store ingest server.
 - TOML configuration file.
 - Client certificate file.
@@ -17,6 +18,10 @@ Prepare the items below before running REproduce.
 
 Prepare the data store ingest address, the data store server name used for TLS
 verification, and the certificate files needed for the connection.
+
+Both the data store (Giganto) and the Central Manager (REview) must accept
+X25519MLKEM768 over TLS 1.3. REproduce offers no classical key-exchange fallback
+and does not connect using TLS 1.2.
 
 See [Top-Level Settings](configuration.md#top-level-settings) for the TOML
 fields and accepted address format.

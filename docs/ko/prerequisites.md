@@ -5,6 +5,12 @@
 - 인증서, 개인 키, 신뢰할 CA 인증서(PEM 형식)
 - TOML 설정 파일
 - Giganto 서버 0.39.0 이상
+- 원격 모드 사용 시 REview 0.82.0 이상(프로토콜 0.55.0)
+
+## 연결 및 TLS 준비
+
+Giganto와 Central Manager(REview)는 TLS 1.3에서 X25519MLKEM768 키 교환을
+지원해야 합니다. REproduce는 고전 키 교환으로 대체하거나 TLS 1.2로 연결하지 않습니다.
 
 ## Netflow v9 입력 사용 시 준비
 
