@@ -588,6 +588,19 @@ Where the crate handles key material or secrets:
   in its pull request, as the shared rule asks, and an update of this
   section naming the module.
 
+## TLS key exchange settings
+
+1. `default_crypto_provider` in `src/sender.rs` defines the default profile:
+   X25519MLKEM768 only, with all stock aws-lc-rs TLS 1.3 cipher suites.
+   `build_rustls_client_config` explicitly selects TLS 1.3 only. The Central
+   Manager TLS profile is defined by review-protocol's
+   `client_config_from_pem`, not in reproduce. See
+   [Certificate verification modules](#certificate-verification-modules)
+   for the configuration path of each connection.
+2. Clients toward external services that keep library defaults, with the
+   reason: None.
+3. Remaining exceptions: None.
+
 ## Validation
 
 - The `check` job (`ubuntu-latest`) in `.github/workflows/ci.yml` runs the
