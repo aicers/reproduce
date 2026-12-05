@@ -4,6 +4,18 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.31.0](https://github.com/aicers/reproduce/compare/0.30.0...0.31.0) - 2026-12-05
+
+### Added
+
+- [**breaking**] require X25519MLKEM768 over TLS 1.3 for component connections ([#1133](https://github.com/aicers/reproduce/pull/1133))
+- [**breaking**] announce protocol 0.54.0 to the Central Manager ([#1123](https://github.com/aicers/reproduce/pull/1123))
+
+### Other
+
+- make the dropped-stream journal test deterministic ([#1128](https://github.com/aicers/reproduce/pull/1128))
+- update shared instruction blocks to 0.6.6 ([#1127](https://github.com/aicers/reproduce/pull/1127))
+
 ## [0.30.0](https://github.com/aicers/reproduce/compare/0.29.0...0.30.0) - 2026-11-28
 
 ### Added
