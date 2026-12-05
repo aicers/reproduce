@@ -453,17 +453,7 @@ fn build_client_config(
     cert_chain: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
 ) -> std::result::Result<quinn::ClientConfig, SenderError> {
-    // Pin aws-lc-rs explicitly so this connection never depends on the
-    // process-level default provider.
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|source| SenderError::context("unsupported TLS protocol versions", source))?
-        .with_root_certificates(server_root)
-        .with_client_auth_cert(cert_chain, private_key)
-        .map_err(|source| {
-            SenderError::context("invalid client certificate or private key", source)
-        })?;
+    let client_crypto = build_rustls_client_config(server_root, cert_chain, private_key)?;
 
     let mut transport = TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(INTERVAL)));
@@ -474,6 +464,30 @@ fn build_client_config(
     ));
     client_config.transport_config(Arc::new(transport));
     Ok(client_config)
+}
+
+/// Builds the default TLS profile from the stock aws-lc-rs provider.
+fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    provider
+        .cipher_suites
+        .retain(|suite| suite.tls13().is_some());
+    provider
+}
+
+/// Builds the Giganto TLS client configuration from the parsed TLS materials.
+fn build_rustls_client_config(
+    server_root: rustls::RootCertStore,
+    cert_chain: Vec<CertificateDer<'static>>,
+    private_key: PrivateKeyDer<'static>,
+) -> std::result::Result<rustls::ClientConfig, SenderError> {
+    rustls::ClientConfig::builder_with_provider(Arc::new(default_crypto_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|source| SenderError::context("unsupported TLS protocol versions", source))?
+        .with_root_certificates(server_root)
+        .with_client_auth_cert(cert_chain, private_key)
+        .map_err(|source| SenderError::context("invalid client certificate or private key", source))
 }
 
 /// Builds a `RootCertStore` from a list of PEM-encoded CA certificate file
@@ -619,14 +633,139 @@ mod tests {
         );
     }
 
-    /// `build_client_config`, and review-protocol's client for the Central
-    /// Manager, both build their TLS configuration from this provider.
+    fn fixture_client_tls_config() -> rustls::ClientConfig {
+        build_rustls_client_config(
+            to_root_cert(&[fixture_path(TEST_ROOT_PEM)]).unwrap(),
+            load_cert_chain(Path::new(&fixture_path(TEST_CERT_PEM))).unwrap(),
+            load_private_key(Path::new(&fixture_path(TEST_KEY_PEM))).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn fixture_server_tls_config(
+        provider: rustls::crypto::CryptoProvider,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> rustls::ServerConfig {
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                load_cert_chain(Path::new(&fixture_path(TEST_CERT_PEM))).unwrap(),
+                load_private_key(Path::new(&fixture_path(TEST_KEY_PEM))).unwrap(),
+            )
+            .unwrap()
+    }
+
     #[test]
-    fn client_provider_offers_hybrid_post_quantum_key_exchange_first() {
-        let provider = rustls::crypto::aws_lc_rs::default_provider();
+    fn giganto_client_uses_default_tls_profile() {
+        let config = fixture_client_tls_config();
+        let provider = config.crypto_provider();
         assert_eq!(
-            provider.kx_groups.first().map(|group| group.name()),
-            Some(rustls::NamedGroup::X25519MLKEM768),
+            provider
+                .kx_groups
+                .iter()
+                .map(|group| group.name())
+                .collect::<Vec<_>>(),
+            [rustls::NamedGroup::X25519MLKEM768],
+        );
+        assert!(
+            provider
+                .cipher_suites
+                .iter()
+                .all(|suite| suite.tls13().is_some())
+        );
+        let stock_tls13_suites: Vec<_> = rustls::crypto::aws_lc_rs::default_provider()
+            .cipher_suites
+            .into_iter()
+            .filter(|suite| suite.tls13().is_some())
+            .collect();
+        assert_eq!(provider.cipher_suites, stock_tls13_suites);
+        assert!(
+            provider
+                .cipher_suites
+                .iter()
+                .any(|suite| { suite.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256 })
+        );
+    }
+
+    #[test]
+    fn giganto_client_rejects_tls12_only_server() {
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(fixture_client_tls_config()),
+            TEST_SERVER_NAME.try_into().unwrap(),
+        )
+        .unwrap();
+        let server_config = fixture_server_tls_config(
+            rustls::crypto::aws_lc_rs::default_provider(),
+            &[&rustls::version::TLS12],
+        );
+        let mut server = rustls::ServerConnection::new(Arc::new(server_config)).unwrap();
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello).unwrap();
+        server.read_tls(&mut hello.as_slice()).unwrap();
+        assert_eq!(
+            server.process_new_packets().unwrap_err(),
+            rustls::Error::PeerIncompatible(rustls::PeerIncompatible::Tls12NotOfferedOrEnabled),
+        );
+    }
+
+    async fn quic_handshake_with_server_group(
+        group: &'static dyn rustls::crypto::SupportedKxGroup,
+    ) -> (
+        std::result::Result<Connection, quinn::ConnectionError>,
+        std::result::Result<Connection, quinn::ConnectionError>,
+    ) {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![group];
+        let server_crypto = fixture_server_tls_config(provider, &[&rustls::version::TLS13]);
+        let server_config = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto).unwrap(),
+        ));
+        let server_endpoint =
+            Endpoint::server(server_config, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let client_endpoint = create_endpoint(
+            &fixture_path(TEST_CERT_PEM),
+            &fixture_path(TEST_KEY_PEM),
+            &[fixture_path(TEST_ROOT_PEM)],
+        )
+        .unwrap();
+        let connecting = client_endpoint
+            .connect(server_endpoint.local_addr().unwrap(), TEST_SERVER_NAME)
+            .unwrap();
+        let results = timeout(TEST_TIMEOUT, async {
+            tokio::join!(connecting, async {
+                server_endpoint.accept().await.unwrap().await
+            })
+        })
+        .await
+        .expect("both peers should finish the QUIC handshake without timing out");
+        client_endpoint.close(VarInt::from_u32(0), b"test complete");
+        server_endpoint.close(VarInt::from_u32(0), b"test complete");
+        tokio::join!(client_endpoint.wait_idle(), server_endpoint.wait_idle());
+        results
+    }
+
+    #[tokio::test]
+    async fn giganto_client_connects_with_hybrid_only_server() {
+        let (client, server) =
+            quic_handshake_with_server_group(rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768)
+                .await;
+        client.expect("Giganto client should accept a hybrid-only server");
+        server.expect("hybrid-only server should accept the Giganto client");
+    }
+
+    #[tokio::test]
+    async fn giganto_client_rejects_classical_only_server() {
+        let (client, server) =
+            quic_handshake_with_server_group(rustls::crypto::aws_lc_rs::kx_group::X25519).await;
+        assert!(
+            matches!(client, Err(quinn::ConnectionError::ConnectionClosed(_))),
+            "{client:?}"
+        );
+        assert!(
+            matches!(server, Err(quinn::ConnectionError::TransportError(_))),
+            "{server:?}"
         );
     }
 
