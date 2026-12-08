@@ -2,7 +2,8 @@ use std::net::IpAddr;
 
 use anyhow::Context;
 use giganto_client::ingest::network::{
-    Conn, DceRpc, Dns, Ftp, FtpCommand, Http, Kerberos, Ldap, Ntlm, Rdp, Smtp, Ssh, Tls,
+    Conn, DceRpc, Dns, DnsRecordData, DnsResourceRecord, Ftp, FtpCommand, Http, Kerberos, Ldap,
+    Ntlm, Rdp, Smtp, Ssh, Tls,
 };
 use num_traits::ToPrimitive;
 
@@ -11,6 +12,11 @@ use super::{
 };
 
 type Result<T> = ZeekResult<T>;
+
+/// The value Zeek writes for an unset field.
+const ZEEK_UNSET_FIELD: &str = "-";
+/// The value Zeek writes for an empty set or vector.
+const ZEEK_EMPTY_FIELD: &str = "(empty)";
 
 macro_rules! zeek_error {
     ($($arg:tt)*) => {
@@ -197,14 +203,7 @@ impl TryFromZeekRecord for Dns {
         } else {
             return Err(zeek_error!("missing query"));
         };
-        let answer = if let Some(answer) = rec.get(21) {
-            answer
-                .split(',')
-                .map(std::string::ToString::to_string)
-                .collect()
-        } else {
-            return Err(zeek_error!("missing answer"));
-        };
+        let answers = rec.get(21).context("missing answer")?;
         let trans_id = if let Some(trans_id) = rec.get(7) {
             if trans_id.eq("-") {
                 0
@@ -294,24 +293,8 @@ impl TryFromZeekRecord for Dns {
         } else {
             return Err(zeek_error!("missing ra_flag"));
         };
-        let ttl = if let Some(ttl) = rec.get(22) {
-            if ttl.eq("-") {
-                Vec::new()
-            } else {
-                let mut ttl_vec = Vec::new();
-                for t in ttl.split(',') {
-                    ttl_vec.push(
-                        t.parse::<f32>()
-                            .context("invalid ttl")?
-                            .to_i32()
-                            .context("failed to convert f32 to i32")?,
-                    );
-                }
-                ttl_vec
-            }
-        } else {
-            return Err(zeek_error!("missing ttl"));
-        };
+        let ttls = parse_zeek_dns_ttls(rec.get(22).context("missing ttl")?)?;
+        let answers = parse_zeek_dns_answers(answers, &query, qclass, &ttls);
 
         Ok((
             Self {
@@ -323,7 +306,6 @@ impl TryFromZeekRecord for Dns {
                 start_time: time,
                 duration: rtt,
                 query,
-                answer,
                 trans_id,
                 rtt,
                 qclass,
@@ -333,7 +315,14 @@ impl TryFromZeekRecord for Dns {
                 tc_flag,
                 rd_flag,
                 ra_flag,
-                ttl,
+                // Zeek's dns.log does not carry the AD and CD bits, the
+                // authority and additional sections, or EDNS.
+                ad_flag: false,
+                cd_flag: false,
+                answers,
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
                 orig_pkts: 0,
                 resp_pkts: 0,
                 orig_l2_bytes: 0,
@@ -342,6 +331,86 @@ impl TryFromZeekRecord for Dns {
             time,
         ))
     }
+}
+
+/// Parses the `TTLs` column of a Zeek `dns.log` line into whole seconds.
+///
+/// `-` and `(empty)` give no TTLs. Within the list, a `-` entry or a
+/// negative value gives `0`, a value above `u32::MAX` gives `u32::MAX`, and
+/// a fraction is dropped; any other entry that is not a finite number,
+/// including `NaN` and an infinity, is an error.
+fn parse_zeek_dns_ttls(column: &str) -> Result<Vec<u32>> {
+    if column == ZEEK_UNSET_FIELD || column == ZEEK_EMPTY_FIELD {
+        return Ok(Vec::new());
+    }
+    column
+        .split(',')
+        .map(|entry| {
+            if entry == ZEEK_UNSET_FIELD {
+                return Ok(0);
+            }
+            let secs = entry
+                .parse::<f64>()
+                .with_context(|| format!("invalid ttl {entry:?}"))?;
+            // `f64::from_str` also accepts `NaN` and infinities in any
+            // letter case; none of them is a TTL, so refuse them before the
+            // range rules below would clamp an infinity to a bound.
+            if !secs.is_finite() {
+                Err(zeek_error!("invalid ttl {entry:?}"))
+            } else if secs <= 0.0 {
+                Ok(0)
+            } else if secs >= f64::from(u32::MAX) {
+                Ok(u32::MAX)
+            } else {
+                // Finite and in range, so the conversion truncates the
+                // fraction and cannot fail.
+                secs.to_u32()
+                    .ok_or_else(|| zeek_error!("invalid ttl {entry:?}"))
+            }
+        })
+        .collect()
+}
+
+/// Builds the answer-section records of a Zeek `dns.log` line.
+///
+/// Each comma-separated value of the `answers` column becomes one record
+/// owned by the query name, with the query class and the TTL at the same
+/// position (`0` where `TTLs` has none). An IPv4 or IPv6 address becomes an
+/// A or AAAA record; any other value is kept unchanged as text with an
+/// unknown type, since Zeek writes other record data as free text whose
+/// type and fields cannot be told apart reliably.
+/// `-` and `(empty)` give no records.
+fn parse_zeek_dns_answers(
+    column: &str,
+    query: &str,
+    qclass: u16,
+    ttls: &[u32],
+) -> Vec<DnsResourceRecord> {
+    const RTYPE_UNKNOWN: u16 = 0;
+    const RTYPE_A: u16 = 1;
+    const RTYPE_AAAA: u16 = 28;
+
+    if column == ZEEK_UNSET_FIELD || column == ZEEK_EMPTY_FIELD {
+        return Vec::new();
+    }
+    column
+        .split(',')
+        .enumerate()
+        .map(|(position, value)| {
+            let (rtype, data) = match value.parse::<IpAddr>() {
+                Ok(addr @ IpAddr::V4(_)) => (RTYPE_A, DnsRecordData::Address(addr)),
+                Ok(addr @ IpAddr::V6(_)) => (RTYPE_AAAA, DnsRecordData::Address(addr)),
+                Err(_) => (RTYPE_UNKNOWN, DnsRecordData::Text(value.to_string())),
+            };
+            DnsResourceRecord {
+                name: query.to_string(),
+                rtype,
+                class: qclass,
+                ttl: ttls.get(position).copied().unwrap_or_default(),
+                data,
+            }
+        })
+        .collect()
 }
 
 impl TryFromZeekRecord for Http {

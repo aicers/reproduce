@@ -3,7 +3,8 @@ use std::net::IpAddr;
 use csv::ReaderBuilder;
 use csv::StringRecord;
 use giganto_client::ingest::network::{
-    Conn, DceRpc, Dns, Ftp, Http, Kerberos, Ldap, Ntlm, Rdp, Smtp, Ssh, Tls,
+    Conn, DceRpc, Dns, DnsRecordData, DnsResourceRecord, Ftp, Http, Kerberos, Ldap, Ntlm, Rdp,
+    Smtp, Ssh, Tls,
 };
 
 use super::TryFromZeekRecord;
@@ -62,7 +63,189 @@ fn zeek_dns() {
 
     let rec = stringrecord(data);
 
-    assert!(Dns::try_from_zeek_record(&rec).is_ok());
+    let (dns, _) = Dns::try_from_zeek_record(&rec).unwrap();
+    assert_eq!(dns.query, "upenn.edu");
+    assert_eq!(dns.qclass, 1);
+    assert_eq!(dns.qtype, 43);
+    assert_eq!(
+        dns.answers,
+        [
+            answer("upenn.edu", 0, 1, 5, text("DS 5 1")),
+            answer("upenn.edu", 0, 1, 5, text("DS 5 2")),
+            answer("upenn.edu", 0, 1, 5, text("RRSIG 43 edu")),
+        ]
+    );
+    assert_zeek_dns_sections_absent(&dns);
+}
+
+/// Builds a Zeek `dns.log` line for `example.com` with qclass 1 and the
+/// given `answers` and `TTLs` columns.
+fn zeek_dns_line(answers: &str, ttls: &str) -> String {
+    format!(
+        "1669773412.689790\tCHhAvVGS1DHFjwGM9\t192.168.153.129\t50729\t192.168.153.2\t53\t\
+         udp\t39080\t0.017821\texample.com\t1\tC_INTERNET\t1\tA\t0\tNOERROR\tF\tF\tT\tT\t0\t\
+         {answers}\t{ttls}\tF"
+    )
+}
+
+fn zeek_dns_from(answers: &str, ttls: &str) -> Dns {
+    Dns::try_from_zeek_record(&stringrecord(&zeek_dns_line(answers, ttls)))
+        .unwrap()
+        .0
+}
+
+fn answer(name: &str, rtype: u16, class: u16, ttl: u32, data: DnsRecordData) -> DnsResourceRecord {
+    DnsResourceRecord {
+        name: name.to_string(),
+        rtype,
+        class,
+        ttl,
+        data,
+    }
+}
+
+fn text(value: &str) -> DnsRecordData {
+    DnsRecordData::Text(value.to_string())
+}
+
+fn address(value: &str) -> DnsRecordData {
+    DnsRecordData::Address(value.parse().unwrap())
+}
+
+/// Asserts the parts of a `Dns` that Zeek's `dns.log` does not carry.
+fn assert_zeek_dns_sections_absent(dns: &Dns) {
+    assert_eq!(dns.authorities, []);
+    assert_eq!(dns.additionals, []);
+    assert!(!dns.ad_flag);
+    assert!(!dns.cd_flag);
+    assert_eq!(dns.edns, None);
+}
+
+#[test]
+fn zeek_dns_typed_answers() {
+    let dns = zeek_dns_from(
+        "192.0.2.1,2001:db8::1,mail.example.com,::ffff:192.0.2.2",
+        "60.000000,3600.900000,-5.000000,0.500000",
+    );
+    assert_eq!(
+        dns.answers,
+        [
+            answer("example.com", 1, 1, 60, address("192.0.2.1")),
+            answer("example.com", 28, 1, 3600, address("2001:db8::1")),
+            answer("example.com", 0, 1, 0, text("mail.example.com")),
+            answer("example.com", 28, 1, 0, address("::ffff:192.0.2.2")),
+        ]
+    );
+    assert_zeek_dns_sections_absent(&dns);
+}
+
+#[test]
+fn zeek_dns_answer_class_is_qclass() {
+    let line =
+        zeek_dns_line("192.0.2.1", "60.000000").replace("\t1\tC_INTERNET\t", "\t3\tC_CHAOS\t");
+    let (dns, _) = Dns::try_from_zeek_record(&stringrecord(&line)).unwrap();
+    assert_eq!(
+        dns.answers,
+        [answer("example.com", 1, 3, 60, address("192.0.2.1"))]
+    );
+
+    let line = zeek_dns_line("192.0.2.1", "60.000000").replace("\t1\tC_INTERNET\t", "\t-\t-\t");
+    let (dns, _) = Dns::try_from_zeek_record(&stringrecord(&line)).unwrap();
+    assert_eq!(
+        dns.answers,
+        [answer("example.com", 1, 0, 60, address("192.0.2.1"))]
+    );
+}
+
+#[test]
+fn zeek_dns_missing_ttls_are_zero() {
+    // Fewer TTLs than answers.
+    let dns = zeek_dns_from("192.0.2.1,192.0.2.2,192.0.2.3", "60.000000");
+    assert_eq!(
+        dns.answers.iter().map(|r| r.ttl).collect::<Vec<_>>(),
+        [60, 0, 0]
+    );
+
+    // No TTLs at all.
+    for ttls in ["-", "(empty)"] {
+        let dns = zeek_dns_from("192.0.2.1,192.0.2.2", ttls);
+        assert_eq!(
+            dns.answers,
+            [
+                answer("example.com", 1, 1, 0, address("192.0.2.1")),
+                answer("example.com", 1, 1, 0, address("192.0.2.2")),
+            ],
+            "TTLs {ttls:?}"
+        );
+    }
+
+    // `-` entries within the list.
+    let dns = zeek_dns_from("192.0.2.1,192.0.2.2,192.0.2.3", "60,-,30");
+    assert_eq!(
+        dns.answers.iter().map(|r| r.ttl).collect::<Vec<_>>(),
+        [60, 0, 30]
+    );
+}
+
+#[test]
+fn zeek_dns_ttl_bounds() {
+    let dns = zeek_dns_from(
+        "192.0.2.1,192.0.2.2,192.0.2.3,192.0.2.4,192.0.2.5",
+        "4294967295.999999,4294967296.000000,1e20,-0.000001,-4294967296.000000",
+    );
+    assert_eq!(
+        dns.answers.iter().map(|r| r.ttl).collect::<Vec<_>>(),
+        [u32::MAX, u32::MAX, u32::MAX, 0, 0]
+    );
+}
+
+#[test]
+fn zeek_dns_ttl_that_is_not_a_number_is_refused() {
+    for ttls in ["x", "60,x", "60,,30", "", "NaN", "5s"] {
+        let line = zeek_dns_line("192.0.2.1,192.0.2.2", ttls);
+        assert!(
+            Dns::try_from_zeek_record(&stringrecord(&line)).is_err(),
+            "TTLs {ttls:?} were accepted"
+        );
+    }
+    // Non-finite values, which `f64` parsing accepts in any letter case, are
+    // refused rather than clamped to `0` or `u32::MAX`.
+    for ttls in [
+        "inf",
+        "Inf",
+        "INF",
+        "+inf",
+        "-inf",
+        "-INF",
+        "infinity",
+        "Infinity",
+        "INFINITY",
+        "-infinity",
+        "-Infinity",
+        "nan",
+        "NAN",
+        "60,inf",
+        "60,-inf",
+        "60,infinity",
+    ] {
+        let line = zeek_dns_line("192.0.2.1,192.0.2.2", ttls);
+        assert!(
+            Dns::try_from_zeek_record(&stringrecord(&line)).is_err(),
+            "TTLs {ttls:?} were accepted"
+        );
+    }
+    // An entry past the last answer is still checked.
+    let line = zeek_dns_line("192.0.2.1", "60,x");
+    assert!(Dns::try_from_zeek_record(&stringrecord(&line)).is_err());
+}
+
+#[test]
+fn zeek_dns_without_answers() {
+    for answers in ["-", "(empty)"] {
+        let dns = zeek_dns_from(answers, "-");
+        assert_eq!(dns.answers, [], "answers {answers:?}");
+        assert_zeek_dns_sections_absent(&dns);
+    }
 }
 
 #[test]

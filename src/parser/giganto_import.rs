@@ -8,6 +8,7 @@ use std::str::FromStr;
 use anyhow::{Context, anyhow};
 use csv::StringRecord;
 use jiff::Timestamp;
+use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -72,6 +73,16 @@ fn parse_optional<T: FromStr>(s: &str) -> std::result::Result<Option<T>, T::Err>
         Ok(None)
     } else {
         s.parse().map(Some)
+    }
+}
+
+/// Parses a column holding the JSON of a value in serde's default form,
+/// where `-` stands for the value's empty form: an empty list or `None`.
+fn parse_json_or_empty<T: DeserializeOwned + Default>(s: &str) -> serde_json::Result<T> {
+    if s == "-" {
+        Ok(T::default())
+    } else {
+        serde_json::from_str(s)
     }
 }
 

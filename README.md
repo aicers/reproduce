@@ -7,7 +7,7 @@ entries to a Giganto server.
 
 ## Requirements
 
-- Giganto 0.39.0 or higher.
+- Giganto 0.40.0 or higher.
 - REview 0.82.0 or higher for remote mode (protocol 0.55.0).
 - Giganto and the Central Manager must accept X25519MLKEM768 over TLS 1.3.
 
