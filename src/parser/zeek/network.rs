@@ -337,7 +337,8 @@ impl TryFromZeekRecord for Dns {
 ///
 /// `-` and `(empty)` give no TTLs. Within the list, a `-` entry or a
 /// negative value gives `0`, a value above `u32::MAX` gives `u32::MAX`, and
-/// a fraction is dropped; any other entry that is not a number is an error.
+/// a fraction is dropped; any other entry that is not a finite number,
+/// including `NaN` and an infinity, is an error.
 fn parse_zeek_dns_ttls(column: &str) -> Result<Vec<u32>> {
     if column == ZEEK_UNSET_FIELD || column == ZEEK_EMPTY_FIELD {
         return Ok(Vec::new());
@@ -351,14 +352,17 @@ fn parse_zeek_dns_ttls(column: &str) -> Result<Vec<u32>> {
             let secs = entry
                 .parse::<f64>()
                 .with_context(|| format!("invalid ttl {entry:?}"))?;
-            if secs.is_nan() {
+            // `f64::from_str` also accepts `NaN` and infinities in any
+            // letter case; none of them is a TTL, so refuse them before the
+            // range rules below would clamp an infinity to a bound.
+            if !secs.is_finite() {
                 Err(zeek_error!("invalid ttl {entry:?}"))
             } else if secs <= 0.0 {
                 Ok(0)
             } else if secs >= f64::from(u32::MAX) {
                 Ok(u32::MAX)
             } else {
-                // In range and not NaN, so the conversion truncates the
+                // Finite and in range, so the conversion truncates the
                 // fraction and cannot fail.
                 secs.to_u32()
                     .ok_or_else(|| zeek_error!("invalid ttl {entry:?}"))

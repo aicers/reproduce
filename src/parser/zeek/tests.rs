@@ -208,6 +208,32 @@ fn zeek_dns_ttl_that_is_not_a_number_is_refused() {
             "TTLs {ttls:?} were accepted"
         );
     }
+    // Non-finite values, which `f64` parsing accepts in any letter case, are
+    // refused rather than clamped to `0` or `u32::MAX`.
+    for ttls in [
+        "inf",
+        "Inf",
+        "INF",
+        "+inf",
+        "-inf",
+        "-INF",
+        "infinity",
+        "Infinity",
+        "INFINITY",
+        "-infinity",
+        "-Infinity",
+        "nan",
+        "NAN",
+        "60,inf",
+        "60,-inf",
+        "60,infinity",
+    ] {
+        let line = zeek_dns_line("192.0.2.1,192.0.2.2", ttls);
+        assert!(
+            Dns::try_from_zeek_record(&stringrecord(&line)).is_err(),
+            "TTLs {ttls:?} were accepted"
+        );
+    }
     // An entry past the last answer is still checked.
     let line = zeek_dns_line("192.0.2.1", "60,x");
     assert!(Dns::try_from_zeek_record(&stringrecord(&line)).is_err());
