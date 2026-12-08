@@ -648,6 +648,19 @@ start = "end"
             "endpoint_windows_event_log",
             "endpoint_journald",
             "endpoint_auditd",
+            "arp",
+            "endpoint_host_state",
+            "sysmon_service_state_change",
+            "sysmon_config_change",
+            "sysmon_error",
+            "endpoint_amsi",
+            "endpoint_etw",
+            "tcp_syn",
+            "mdns",
+            "nbns",
+            "ssdp",
+            "dhcpv6",
+            "llmnr",
         ] {
             let (key, reason) = invalid_key(&with_collector(kind, "/var/log/app.log"));
             assert_eq!(key, "collectors[0].kind", "kind {kind:?}");

@@ -9,7 +9,8 @@ use giganto_client::ingest::network::{
 use super::{
     GigantoImportResult, TryFromGigantoRecord, has_appended_columns, parse_comma_separated,
     parse_giganto_epoch_decimal_timestamp_ns, parse_giganto_rfc3339_timestamp_ns,
-    parse_mac_address, parse_optional, parse_parenthesized_tuples, parse_post_body,
+    parse_json_or_empty, parse_mac_address, parse_optional, parse_parenthesized_tuples,
+    parse_post_body,
 };
 
 type Result<T> = GigantoImportResult<T>;
@@ -20,12 +21,19 @@ const KERBEROS_IDENTIFICATION_FIRST_COLUMN: usize = 22;
 /// The number of Kerberos identification columns: `msg_type`, `preauth`,
 /// `req_etypes`, `enc_part_etype` and `ticket_etype`.
 const KERBEROS_IDENTIFICATION_COLUMNS: usize = 5;
-/// The column the identification fields appended to a DHCP export line
-/// start at; a line from an older export ends before it.
-const DHCP_IDENTIFICATION_FIRST_COLUMN: usize = 32;
-/// The number of DHCP identification columns: `xid`, `chaddr` and
-/// `src_mac`.
-const DHCP_IDENTIFICATION_COLUMNS: usize = 3;
+
+/// The column the fields a DNS export line gained with the separated
+/// resource record sections start at.
+const DNS_SECTIONS_FIRST_COLUMN: usize = 23;
+/// The DNS columns from [`DNS_SECTIONS_FIRST_COLUMN`] on, in order.
+const DNS_SECTIONS_COLUMNS: [&str; 6] = [
+    "ad_flag",
+    "cd_flag",
+    "answers",
+    "authorities",
+    "additionals",
+    "edns",
+];
 
 macro_rules! giganto_import_error {
     ($($arg:tt)*) => {
@@ -163,6 +171,17 @@ impl TryFromGigantoRecord for Dns {
         clippy::too_many_lines
     )]
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        // An export from an earlier Giganto has `answer` where `trans_id` is
+        // now, and so on, and ends with `ttl` at column 24. Its columns
+        // past `query` would be read shifted, so a short line is refused by
+        // the first column it lacks before any of them is read.
+        if let Some(missing) = rec
+            .len()
+            .checked_sub(DNS_SECTIONS_FIRST_COLUMN)
+            .and_then(|position| DNS_SECTIONS_COLUMNS.get(position))
+        {
+            return Err(giganto_import_error!("missing {missing}"));
+        }
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -240,25 +259,17 @@ impl TryFromGigantoRecord for Dns {
         } else {
             return Err(giganto_import_error!("missing query"));
         };
-        let answer = if let Some(answer) = rec.get(14) {
-            answer
-                .split(',')
-                .map(std::string::ToString::to_string)
-                .collect()
-        } else {
-            return Err(giganto_import_error!("missing answer"));
-        };
-        let trans_id = if let Some(trans_id) = rec.get(15) {
+        let trans_id = if let Some(trans_id) = rec.get(14) {
             trans_id.parse::<u16>().context("invalid trans_id")?
         } else {
             return Err(giganto_import_error!("missing trans_id"));
         };
-        let rtt = if let Some(rtt) = rec.get(16) {
+        let rtt = if let Some(rtt) = rec.get(15) {
             rtt.parse::<i64>().context("invalid rtt")?
         } else {
             return Err(giganto_import_error!("missing rtt"));
         };
-        let qclass = if let Some(qclass) = rec.get(17) {
+        let qclass = if let Some(qclass) = rec.get(16) {
             match qclass {
                 "C_INTERNET" => 1,
                 _ => 0,
@@ -266,68 +277,36 @@ impl TryFromGigantoRecord for Dns {
         } else {
             return Err(giganto_import_error!("missing qclass"));
         };
-        let qtype = if let Some(qtype) = rec.get(18) {
+        let qtype = if let Some(qtype) = rec.get(17) {
             parse_qtype(qtype)
         } else {
             return Err(giganto_import_error!("missing qtype"));
         };
-        let rcode = if let Some(rcode) = rec.get(19) {
+        let rcode = if let Some(rcode) = rec.get(18) {
             rcode.parse::<u16>().context("rcode")?
         } else {
             return Err(giganto_import_error!("missing rcode"));
         };
-        let aa_flag = if let Some(aa) = rec.get(20) {
-            if aa.eq("true") {
-                true
-            } else if aa.eq("false") {
-                false
-            } else {
-                return Err(giganto_import_error!("invalid aa_flag"));
-            }
-        } else {
-            return Err(giganto_import_error!("missing aa_flag"));
-        };
-        let tc_flag = if let Some(tc) = rec.get(21) {
-            if tc.eq("true") {
-                true
-            } else if tc.eq("false") {
-                false
-            } else {
-                return Err(giganto_import_error!("invalid tc_flag"));
-            }
-        } else {
-            return Err(giganto_import_error!("missing tc_flag"));
-        };
-        let rd_flag = if let Some(rd) = rec.get(22) {
-            if rd.eq("true") {
-                true
-            } else if rd.eq("false") {
-                false
-            } else {
-                return Err(giganto_import_error!("invalid rd_flag"));
-            }
-        } else {
-            return Err(giganto_import_error!("missing rd_flag"));
-        };
-        let ra_flag = if let Some(ra) = rec.get(23) {
-            if ra.eq("true") {
-                true
-            } else if ra.eq("false") {
-                false
-            } else {
-                return Err(giganto_import_error!("invalid ra_flag"));
-            }
-        } else {
-            return Err(giganto_import_error!("missing ra_flag"));
-        };
-
-        let mut ttl = Vec::new();
-        let ttl_str = rec.get(24).context("missing ttl")?;
-        if ttl_str != "-" {
-            for t in ttl_str.split(',') {
-                ttl.push(t.parse::<i32>().context("invalid ttl")?);
-            }
-        }
+        let aa_flag =
+            parse_dns_flag(rec.get(19).context("missing aa_flag")?).context("invalid aa_flag")?;
+        let tc_flag =
+            parse_dns_flag(rec.get(20).context("missing tc_flag")?).context("invalid tc_flag")?;
+        let rd_flag =
+            parse_dns_flag(rec.get(21).context("missing rd_flag")?).context("invalid rd_flag")?;
+        let ra_flag =
+            parse_dns_flag(rec.get(22).context("missing ra_flag")?).context("invalid ra_flag")?;
+        let ad_flag =
+            parse_dns_flag(rec.get(23).context("missing ad_flag")?).context("invalid ad_flag")?;
+        let cd_flag =
+            parse_dns_flag(rec.get(24).context("missing cd_flag")?).context("invalid cd_flag")?;
+        let answers = parse_json_or_empty(rec.get(25).context("missing answers")?)
+            .context("invalid answers")?;
+        let authorities = parse_json_or_empty(rec.get(26).context("missing authorities")?)
+            .context("invalid authorities")?;
+        let additionals = parse_json_or_empty(rec.get(27).context("missing additionals")?)
+            .context("invalid additionals")?;
+        let edns =
+            parse_json_or_empty(rec.get(28).context("missing edns")?).context("invalid edns")?;
 
         Ok((
             Self {
@@ -339,7 +318,6 @@ impl TryFromGigantoRecord for Dns {
                 start_time,
                 duration,
                 query,
-                answer,
                 trans_id,
                 rtt,
                 qclass,
@@ -349,7 +327,12 @@ impl TryFromGigantoRecord for Dns {
                 tc_flag,
                 rd_flag,
                 ra_flag,
-                ttl,
+                ad_flag,
+                cd_flag,
+                answers,
+                authorities,
+                additionals,
+                edns,
                 orig_pkts,
                 resp_pkts,
                 orig_l2_bytes,
@@ -357,6 +340,15 @@ impl TryFromGigantoRecord for Dns {
             },
             time,
         ))
+    }
+}
+
+/// Parses a DNS header flag as Giganto exports it, `true` or `false`.
+fn parse_dns_flag(s: &str) -> Result<bool> {
+    match s {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(giganto_import_error!("{s:?} is neither true nor false")),
     }
 }
 
@@ -2888,24 +2880,39 @@ impl TryFromGigantoRecord for Dhcp {
         let options = parse_dhcp_options(rec.get(31).context("missing options")?)
             .context("invalid options")?;
 
-        let (xid, chaddr, src_mac) = if has_appended_columns(
-            rec,
-            DHCP_IDENTIFICATION_FIRST_COLUMN,
-            DHCP_IDENTIFICATION_COLUMNS,
-        )? {
-            let xid = rec
-                .get(32)
-                .context("missing xid")?
-                .parse::<u32>()
-                .context("invalid xid")?;
-            let chaddr = parse_comma_separated(rec.get(33).context("missing chaddr")?)
-                .context("invalid chaddr")?;
-            let src_mac = parse_mac_address(rec.get(34).context("missing src_mac")?)
-                .context("invalid src_mac")?;
-            (xid, chaddr, src_mac)
-        } else {
-            (0, Vec::new(), None)
-        };
+        let xid = rec
+            .get(32)
+            .context("missing xid")?
+            .parse::<u32>()
+            .context("invalid xid")?;
+        let chaddr = parse_comma_separated(rec.get(33).context("missing chaddr")?)
+            .context("invalid chaddr")?;
+        let src_mac = parse_mac_address(rec.get(34).context("missing src_mac")?)
+            .context("invalid src_mac")?;
+        let op = rec
+            .get(35)
+            .context("missing op")?
+            .parse::<u8>()
+            .context("invalid op")?;
+        let htype = rec
+            .get(36)
+            .context("missing htype")?
+            .parse::<u8>()
+            .context("invalid htype")?;
+        let hops = rec
+            .get(37)
+            .context("missing hops")?
+            .parse::<u8>()
+            .context("invalid hops")?;
+        let flags = rec
+            .get(38)
+            .context("missing flags")?
+            .parse::<u16>()
+            .context("invalid flags")?;
+        let sname = rec.get(39).context("missing sname")?.to_string();
+        let file = rec.get(40).context("missing file")?.to_string();
+        let ip_ttl =
+            parse_optional(rec.get(41).context("missing ip_ttl")?).context("invalid ip_ttl")?;
 
         Ok((
             Self {
@@ -2942,6 +2949,13 @@ impl TryFromGigantoRecord for Dhcp {
                 xid,
                 chaddr,
                 src_mac,
+                op,
+                htype,
+                hops,
+                flags,
+                sname,
+                file,
+                ip_ttl,
             },
             time,
         ))
@@ -3177,6 +3191,27 @@ impl TryFromGigantoRecord for Radius {
         } else {
             return Err(giganto_import_error!("missing message"));
         };
+        let acct_status_type = rec
+            .get(27)
+            .context("missing acct_status_type")?
+            .parse::<u32>()
+            .context("invalid acct_status_type")?;
+        let framed_ip = rec
+            .get(28)
+            .context("missing framed_ip")?
+            .parse::<IpAddr>()
+            .context("invalid framed_ip")?;
+        let calling_station_id =
+            parse_comma_separated(rec.get(29).context("missing calling_station_id")?)
+                .context("invalid calling_station_id")?;
+        let called_station_id =
+            parse_comma_separated(rec.get(30).context("missing called_station_id")?)
+                .context("invalid called_station_id")?;
+        let nas_port_id = parse_comma_separated(rec.get(31).context("missing nas_port_id")?)
+            .context("invalid nas_port_id")?;
+        let acct_session_id =
+            parse_comma_separated(rec.get(32).context("missing acct_session_id")?)
+                .context("invalid acct_session_id")?;
 
         Ok((
             Self {
@@ -3201,6 +3236,12 @@ impl TryFromGigantoRecord for Radius {
                 nas_id,
                 nas_port_type,
                 message,
+                acct_status_type,
+                framed_ip,
+                calling_station_id,
+                called_station_id,
+                nas_port_id,
+                acct_session_id,
                 orig_pkts,
                 resp_pkts,
                 orig_l2_bytes,
