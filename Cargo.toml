@@ -39,7 +39,7 @@ quinn = { version = "0.11", default-features = false, features = [
 ] }
 rayon = "1"
 regex = "1"
-review-protocol = { git = "https://github.com/aicers/review-protocol.git", tag = "0.41.1", features = [
+review-protocol = { git = "https://github.com/aicers/review-protocol.git", tag = "0.46.0", features = [
     "client",
 ] }
 rustls = { version = "0.23.46", default-features = false, features = [
@@ -70,7 +70,7 @@ rcgen = { version = "0.14", default-features = false, features = [
     "pem",
     "x509-parser",
 ] }
-review-protocol = { git = "https://github.com/aicers/review-protocol.git", tag = "0.41.1", features = [
+review-protocol = { git = "https://github.com/aicers/review-protocol.git", tag = "0.46.0", features = [
     "server",
 ] }
 # Enable TLS 1.2 in tests to verify the Giganto client rejects it.
