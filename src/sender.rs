@@ -453,9 +453,17 @@ fn build_client_config(
     cert_chain: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
 ) -> std::result::Result<quinn::ClientConfig, SenderError> {
+    const CRYPTO_BUFFER_SIZE: usize = 65_536;
+    const INITIAL_CONGESTION_WINDOW: u64 = 32_000;
+
     let client_crypto = build_rustls_client_config(server_root, cert_chain, private_key)?;
 
+    // Allow the larger certificate chains and signatures in ML-DSA-87 handshakes.
+    let mut cubic = quinn::congestion::CubicConfig::default();
+    cubic.initial_window(INITIAL_CONGESTION_WINDOW);
     let mut transport = TransportConfig::default();
+    transport.crypto_buffer_size(CRYPTO_BUFFER_SIZE);
+    transport.congestion_controller_factory(Arc::new(cubic));
     transport.keep_alive_interval(Some(Duration::from_secs(INTERVAL)));
 
     let mut client_config = quinn::ClientConfig::new(Arc::new(
@@ -640,6 +648,21 @@ mod tests {
             load_private_key(Path::new(&fixture_path(TEST_KEY_PEM))).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn giganto_client_uses_transport_values_for_large_handshakes() {
+        let config = build_client_config(
+            to_root_cert(&[fixture_path(TEST_ROOT_PEM)]).unwrap(),
+            load_cert_chain(Path::new(&fixture_path(TEST_CERT_PEM))).unwrap(),
+            load_private_key(Path::new(&fixture_path(TEST_KEY_PEM))).unwrap(),
+        )
+        .unwrap();
+
+        // Quinn exposes these transport fields only through Debug.
+        let debug = format!("{config:?}");
+        assert!(debug.contains("crypto_buffer_size: 65536,"), "{debug}");
+        assert!(debug.contains("keep_alive_interval: Some(5s)"), "{debug}");
     }
 
     fn fixture_server_tls_config(
@@ -1479,6 +1502,12 @@ mod tests {
     /// - A **client** leaf with SAN `validation.data-broker.localhost.bootroot.test`
     ///   and `ClientAuth` EKU.
     fn generate_bootroot_pki() -> BootrootPki {
+        generate_bootroot_pki_with_algorithm(&rcgen::PKCS_ECDSA_P384_SHA384)
+    }
+
+    fn generate_bootroot_pki_with_algorithm(
+        algorithm: &'static rcgen::SignatureAlgorithm,
+    ) -> BootrootPki {
         // Root CA
         let mut root_params =
             CertificateParams::new(Vec::<String>::new()).expect("root CA params should be valid");
@@ -1487,7 +1516,7 @@ mod tests {
             .distinguished_name
             .push(rcgen::DnType::CommonName, "Test Root CA");
         root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let root_key = KeyPair::generate().expect("root CA key should generate");
+        let root_key = KeyPair::generate_for(algorithm).expect("root CA key should generate");
         let root_cert = root_params
             .self_signed(&root_key)
             .expect("root CA should self-sign");
@@ -1500,7 +1529,7 @@ mod tests {
             .distinguished_name
             .push(rcgen::DnType::CommonName, "Test Intermediate CA");
         inter_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let inter_key = KeyPair::generate().expect("intermediate key should generate");
+        let inter_key = KeyPair::generate_for(algorithm).expect("intermediate key should generate");
         let root_issuer = Issuer::from_ca_cert_der(root_cert.der(), &root_key)
             .expect("root issuer should be constructible");
         let inter_cert = inter_params
@@ -1518,7 +1547,7 @@ mod tests {
             .push(rcgen::DnType::CommonName, SERVER_SAN);
         server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         server_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        let server_key = KeyPair::generate().expect("server leaf key should generate");
+        let server_key = KeyPair::generate_for(algorithm).expect("server leaf key should generate");
         let server_cert = server_params
             .signed_by(&server_key, &inter_issuer)
             .expect("server leaf should be signed by intermediate");
@@ -1531,7 +1560,7 @@ mod tests {
             .push(rcgen::DnType::CommonName, CLIENT_SAN);
         client_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-        let client_key = KeyPair::generate().expect("client leaf key should generate");
+        let client_key = KeyPair::generate_for(algorithm).expect("client leaf key should generate");
         let client_cert = client_params
             .signed_by(&client_key, &inter_issuer)
             .expect("client leaf should be signed by intermediate");
@@ -1710,6 +1739,63 @@ mod tests {
             .local_addr()
             .context("mTLS server should have a local address")?;
         Ok((endpoint, addr))
+    }
+
+    async fn assert_giganto_mtls_transport(pki: BootrootPki) {
+        let dir = tempdir().expect("tempdir should be created");
+        let (server_endpoint, server_addr) =
+            build_bootroot_server_endpoint(&pki, dir.path()).expect("mTLS server should start");
+
+        let chain = format!("{}{}", pki.client_cert_pem, pki.intermediate_ca_pem);
+        let cert_path = write_pem(dir.path(), "client-chain.pem", &chain);
+        let key_file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        fs::write(key_file.path(), &pki.client_key_pem).unwrap();
+        let key_path = key_file.path().to_str().unwrap();
+        let root_path = write_pem(dir.path(), "root.pem", &pki.root_ca_pem);
+        let inter_path = write_pem(dir.path(), "intermediate.pem", &pki.intermediate_ca_pem);
+
+        assert!(
+            pki.client_key_pem
+                .starts_with("-----BEGIN PRIVATE KEY-----")
+        );
+        let client_endpoint = create_endpoint(&cert_path, key_path, &[root_path, inter_path])
+            .expect("client endpoint should load the PEM identity and CA files");
+        let connect = client_endpoint.connect(server_addr, SERVER_SAN).unwrap();
+        let (client_result, server_result) = timeout(TEST_TIMEOUT, async {
+            tokio::join!(connect, async {
+                server_endpoint.accept().await.unwrap().await
+            })
+        })
+        .await
+        .expect("mutual TLS handshake should complete in time");
+        let client = client_result.expect("client should authenticate the server");
+        let server = server_result.expect("server should authenticate the client");
+
+        let congestion = client.congestion_state();
+        assert_eq!(congestion.initial_window(), 32_000);
+        assert!(congestion.into_any().is::<quinn::congestion::Cubic>());
+        let identity = server
+            .peer_identity()
+            .expect("client must present its chain");
+        let client_chain = identity.downcast::<Vec<CertificateDer<'static>>>().unwrap();
+        assert_eq!(
+            *client_chain,
+            parse_cert_chain(&cert_path, chain.into_bytes()).unwrap()
+        );
+
+        client_endpoint.close(0_u32.into(), b"test complete");
+        server_endpoint.close(0_u32.into(), b"test complete");
+    }
+
+    #[tokio::test]
+    async fn giganto_client_mtls_with_ml_dsa_87_pem() {
+        assert_giganto_mtls_transport(generate_bootroot_pki_with_algorithm(&rcgen::PKCS_ML_DSA_87))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn giganto_client_mtls_with_ecdsa_pem() {
+        assert_giganto_mtls_transport(generate_bootroot_pki()).await;
     }
 
     #[tokio::test]
