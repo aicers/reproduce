@@ -2,8 +2,8 @@ use std::net::IpAddr;
 
 use anyhow::Context;
 use giganto_client::ingest::network::{
-    Conn, DceRpc, Dns, DnsRecordData, DnsResourceRecord, Ftp, FtpCommand, Http, Kerberos, Ldap,
-    Ntlm, Rdp, Smtp, Ssh, Tls,
+    CaptureOrigin, Conn, DceRpc, Dns, DnsRecordData, DnsResourceRecord, Ftp, FtpCommand, Http,
+    Kerberos, Ldap, Ntlm, Rdp, Smtp, Ssh, Tls,
 };
 use num_traits::ToPrimitive;
 
@@ -144,6 +144,10 @@ impl TryFromZeekRecord for Conn {
                 resp_pkts,
                 orig_l2_bytes: 0,
                 resp_l2_bytes: 0,
+                continued: false,
+                orig_missed_bytes: 0,
+                resp_missed_bytes: 0,
+                origin: CaptureOrigin::default(),
             },
             time,
         ))
@@ -327,6 +331,7 @@ impl TryFromZeekRecord for Dns {
                 resp_pkts: 0,
                 orig_l2_bytes: 0,
                 resp_l2_bytes: 0,
+                origin: CaptureOrigin::default(),
             },
             time,
         ))
@@ -558,6 +563,8 @@ impl TryFromZeekRecord for Http {
         filenames.extend(resp_filenames);
         let mut mime_types = orig_mime_types;
         mime_types.extend(resp_mime_types);
+        // One position per file; the hashes are unknown.
+        let file_sha256 = vec![String::new(); filenames.len()];
 
         Ok((
             Self {
@@ -598,6 +605,8 @@ impl TryFromZeekRecord for Http {
                 resp_pkts: 0,
                 orig_l2_bytes: 0,
                 resp_l2_bytes: 0,
+                file_sha256,
+                origin: CaptureOrigin::default(),
             },
             time,
         ))
@@ -663,6 +672,7 @@ impl TryFromZeekRecord for Kerberos {
                 req_etypes: Vec::new(),
                 enc_part_etype: None,
                 ticket_etype: None,
+                origin: CaptureOrigin::default(),
             },
             time,
         ))
@@ -738,6 +748,7 @@ impl TryFromZeekRecord for Ntlm {
                 resp_pkts: 0,
                 orig_l2_bytes: 0,
                 resp_l2_bytes: 0,
+                origin: CaptureOrigin::default(),
             },
             time,
         ))
@@ -794,6 +805,7 @@ impl TryFromZeekRecord for Rdp {
                 resp_pkts: 0,
                 orig_l2_bytes: 0,
                 resp_l2_bytes: 0,
+                origin: CaptureOrigin::default(),
             },
             time,
         ))
@@ -881,6 +893,8 @@ impl TryFromZeekRecord for Smtp {
                 resp_pkts: 0,
                 orig_l2_bytes: 0,
                 resp_l2_bytes: 0,
+                message_sha256: String::new(),
+                origin: CaptureOrigin::default(),
             },
             time,
         ))
@@ -980,6 +994,7 @@ impl TryFromZeekRecord for Ssh {
                 resp_pkts: 0,
                 orig_l2_bytes: 0,
                 resp_l2_bytes: 0,
+                origin: CaptureOrigin::default(),
             },
             time,
         ))
@@ -1040,6 +1055,7 @@ impl TryFromZeekRecord for DceRpc {
                 resp_l2_bytes: 0,
                 context: Vec::new(),
                 request: Vec::new(),
+                origin: CaptureOrigin::default(),
             },
             time,
         ))
@@ -1146,6 +1162,9 @@ impl TryFromZeekRecord for Ftp {
             file: String::new(),
             file_size: 0,
             file_id: String::new(),
+            time: 0,
+            file_sha256: String::new(),
+            user: String::new(),
         };
 
         Ok((
@@ -1164,6 +1183,7 @@ impl TryFromZeekRecord for Ftp {
                 resp_pkts: 0,
                 orig_l2_bytes: 0,
                 resp_l2_bytes: 0,
+                origin: CaptureOrigin::default(),
             },
             time,
         ))
@@ -1290,6 +1310,8 @@ impl TryFromZeekRecord for Ldap {
                 resp_pkts: 0,
                 orig_l2_bytes: 0,
                 resp_l2_bytes: 0,
+                times: Vec::new(),
+                origin: CaptureOrigin::default(),
             },
             time,
         ))
@@ -1380,6 +1402,8 @@ impl TryFromZeekRecord for Tls {
                 resp_pkts: 0,
                 orig_l2_bytes: 0,
                 resp_l2_bytes: 0,
+                ja4: String::new(),
+                origin: CaptureOrigin::default(),
             },
             time,
         ))

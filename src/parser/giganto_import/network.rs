@@ -2,38 +2,18 @@ use std::net::IpAddr;
 
 use anyhow::Context;
 use giganto_client::ingest::network::{
-    Bootp, Conn, DceRpc, DceRpcContext, Dhcp, Dns, Ftp, FtpCommand, Http, Icmp, Kerberos, Ldap,
-    MalformedDns, Mqtt, Nfs, Ntlm, Radius, Rdp, Smb, Smtp, Ssh, Tls,
+    Bootp, CaptureOrigin, Conn, DceRpc, DceRpcContext, Dhcp, Dns, Ftp, FtpCommand, Http, Icmp,
+    Kerberos, Ldap, MalformedDns, Mqtt, Nfs, Ntlm, Radius, Rdp, Smb, Smtp, Ssh, Tls,
 };
 
 use super::{
-    GigantoImportResult, TryFromGigantoRecord, has_appended_columns, parse_comma_separated,
-    parse_giganto_epoch_decimal_timestamp_ns, parse_giganto_rfc3339_timestamp_ns,
-    parse_json_or_empty, parse_mac_address, parse_optional, parse_parenthesized_tuples,
-    parse_post_body,
+    GigantoImportResult, TryFromGigantoRecord, parse_comma_separated, parse_decimal,
+    parse_giganto_epoch_decimal_timestamp_ns, parse_giganto_rfc3339_timestamp_ns, parse_hex_array,
+    parse_ipv6_prefix, parse_json_or_empty, parse_list, parse_mac_address, parse_optional,
+    parse_optional_with, parse_parenthesized_tuples, parse_post_body, parse_text,
 };
 
 type Result<T> = GigantoImportResult<T>;
-
-/// The column the identification fields appended to a Kerberos export line
-/// start at; a line from an older export ends before it.
-const KERBEROS_IDENTIFICATION_FIRST_COLUMN: usize = 22;
-/// The number of Kerberos identification columns: `msg_type`, `preauth`,
-/// `req_etypes`, `enc_part_etype` and `ticket_etype`.
-const KERBEROS_IDENTIFICATION_COLUMNS: usize = 5;
-
-/// The column the fields a DNS export line gained with the separated
-/// resource record sections start at.
-const DNS_SECTIONS_FIRST_COLUMN: usize = 23;
-/// The DNS columns from [`DNS_SECTIONS_FIRST_COLUMN`] on, in order.
-const DNS_SECTIONS_COLUMNS: [&str; 6] = [
-    "ad_flag",
-    "cd_flag",
-    "answers",
-    "authorities",
-    "additionals",
-    "edns",
-];
 
 macro_rules! giganto_import_error {
     ($($arg:tt)*) => {
@@ -41,9 +21,190 @@ macro_rules! giganto_import_error {
     };
 }
 
+/// The columns that end every network line, after the record's own columns.
+const ORIGIN_COLUMNS: [&str; 3] = ["input_port", "channel_vlan", "vlan"];
+
+/// The columns that end a kind's line: the record's own from `first` on, and
+/// then [`ORIGIN_COLUMNS`].
+///
+/// They start where the lines of an earlier Giganto end or, where an existing
+/// column changed its form, at that column.
+struct TrailingColumns {
+    first: usize,
+    names: &'static [&'static str],
+}
+
+impl TrailingColumns {
+    /// Refuses a line that lacks one of these columns, naming the first one
+    /// it lacks.
+    ///
+    /// This runs before any column is read, so that a line from an earlier
+    /// Giganto is refused for the missing column rather than for a column
+    /// that had another form or place then. A line that ends even before
+    /// these columns is left to the reading of the column it lacks.
+    fn require(&self, rec: &csv::StringRecord) -> Result<()> {
+        let missing = rec
+            .len()
+            .checked_sub(self.first)
+            .and_then(|present| self.names.iter().chain(&ORIGIN_COLUMNS).nth(present));
+        match missing {
+            Some(missing) => Err(giganto_import_error!("missing {missing}")),
+            None => Ok(()),
+        }
+    }
+
+    /// Parses the three columns that follow the record's own.
+    fn origin(&self, rec: &csv::StringRecord) -> Result<CaptureOrigin> {
+        let first = self.first + self.names.len();
+        let input_port = parse_text(rec.get(first).context("missing input_port")?);
+        let channel_vlan = parse_optional_with(
+            rec.get(first + 1).context("missing channel_vlan")?,
+            parse_decimal,
+        )
+        .context("invalid channel_vlan")?;
+        let vlan = parse_optional_with(rec.get(first + 2).context("missing vlan")?, parse_decimal)
+            .context("invalid vlan")?;
+        Ok(CaptureOrigin {
+            input_port,
+            channel_vlan,
+            vlan,
+        })
+    }
+}
+
+const CONN_TRAILING: TrailingColumns = TrailingColumns {
+    first: 17,
+    names: &["continued", "orig_missed_bytes", "resp_missed_bytes"],
+};
+const DNS_TRAILING: TrailingColumns = TrailingColumns {
+    first: 23,
+    names: &[
+        "ad_flag",
+        "cd_flag",
+        "answers",
+        "authorities",
+        "additionals",
+        "edns",
+    ],
+};
+const MALFORMED_DNS_TRAILING: TrailingColumns = TrailingColumns {
+    first: 25,
+    names: &[],
+};
+const HTTP_TRAILING: TrailingColumns = TrailingColumns {
+    first: 39,
+    names: &["file_sha256"],
+};
+const RDP_TRAILING: TrailingColumns = TrailingColumns {
+    first: 14,
+    names: &[],
+};
+const SMTP_TRAILING: TrailingColumns = TrailingColumns {
+    first: 20,
+    names: &["message_sha256"],
+};
+const NTLM_TRAILING: TrailingColumns = TrailingColumns {
+    first: 18,
+    names: &[],
+};
+const KERBEROS_TRAILING: TrailingColumns = TrailingColumns {
+    first: 22,
+    names: &[
+        "msg_type",
+        "preauth",
+        "req_etypes",
+        "enc_part_etype",
+        "ticket_etype",
+    ],
+};
+const SSH_TRAILING: TrailingColumns = TrailingColumns {
+    first: 26,
+    names: &[],
+};
+const DCE_RPC_TRAILING: TrailingColumns = TrailingColumns {
+    first: 15,
+    names: &[],
+};
+// The commands had fewer elements in earlier exports.
+const FTP_TRAILING: TrailingColumns = TrailingColumns {
+    first: 15,
+    names: &["commands"],
+};
+const MQTT_TRAILING: TrailingColumns = TrailingColumns {
+    first: 19,
+    names: &[],
+};
+const LDAP_TRAILING: TrailingColumns = TrailingColumns {
+    first: 20,
+    names: &["times"],
+};
+const TLS_TRAILING: TrailingColumns = TrailingColumns {
+    first: 34,
+    names: &["ja4"],
+};
+// `fid` was a decimal number in earlier exports.
+const SMB_TRAILING: TrailingColumns = TrailingColumns {
+    first: 19,
+    names: &[
+        "fid",
+        "create_time",
+        "access_time",
+        "write_time",
+        "change_time",
+        "dialect",
+        "status",
+        "session_id",
+        "tree_id",
+        "user",
+        "domain",
+        "desired_access",
+        "create_disposition",
+        "create_action",
+        "read_bytes",
+        "write_bytes",
+        "new_file_name",
+        "deleted",
+        "encrypted",
+        "continued",
+        "previous_session_id",
+        "server_guid",
+    ],
+};
+const NFS_TRAILING: TrailingColumns = TrailingColumns {
+    first: 15,
+    names: &[],
+};
+const BOOTP_TRAILING: TrailingColumns = TrailingColumns {
+    first: 24,
+    names: &[],
+};
+const DHCP_TRAILING: TrailingColumns = TrailingColumns {
+    first: 42,
+    names: &["option_codes", "max_msg_size"],
+};
+const RADIUS_TRAILING: TrailingColumns = TrailingColumns {
+    first: 33,
+    names: &[
+        "acct_session_time",
+        "acct_terminate_cause",
+        "framed_ipv6_addrs",
+        "framed_ipv6_prefixes",
+        "framed_interface_id",
+    ],
+};
+const ICMP_TRAILING: TrailingColumns = TrailingColumns {
+    first: 17,
+    names: &[],
+};
+
+/// The characters escaped in `reply_msg`, `file` and `user` of an FTP command,
+/// each with what follows the `%` of its escape sequence.
+const FTP_ESCAPES: [(&str, char); 4] = [("25", '%'), ("2C", ','), ("28", '('), ("29", ')')];
+
 impl TryFromGigantoRecord for Conn {
     #[allow(clippy::too_many_lines)]
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        CONN_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -138,6 +299,18 @@ impl TryFromGigantoRecord for Conn {
         } else {
             return Err(giganto_import_error!("missing destination l2 bytes"));
         };
+        let continued = rec
+            .get(17)
+            .context("missing continued")?
+            .parse::<bool>()
+            .context("invalid continued")?;
+        let orig_missed_bytes =
+            parse_decimal::<u64>(rec.get(18).context("missing orig_missed_bytes")?)
+                .context("invalid orig_missed_bytes")?;
+        let resp_missed_bytes =
+            parse_decimal::<u64>(rec.get(19).context("missing resp_missed_bytes")?)
+                .context("invalid resp_missed_bytes")?;
+        let origin = CONN_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -156,6 +329,10 @@ impl TryFromGigantoRecord for Conn {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                continued,
+                orig_missed_bytes,
+                resp_missed_bytes,
+                origin,
             },
             time,
         ))
@@ -171,17 +348,7 @@ impl TryFromGigantoRecord for Dns {
         clippy::too_many_lines
     )]
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
-        // An export from an earlier Giganto has `answer` where `trans_id` is
-        // now, and so on, and ends with `ttl` at column 24. Its columns
-        // past `query` would be read shifted, so a short line is refused by
-        // the first column it lacks before any of them is read.
-        if let Some(missing) = rec
-            .len()
-            .checked_sub(DNS_SECTIONS_FIRST_COLUMN)
-            .and_then(|position| DNS_SECTIONS_COLUMNS.get(position))
-        {
-            return Err(giganto_import_error!("missing {missing}"));
-        }
+        DNS_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -307,6 +474,7 @@ impl TryFromGigantoRecord for Dns {
             .context("invalid additionals")?;
         let edns =
             parse_json_or_empty(rec.get(28).context("missing edns")?).context("invalid edns")?;
+        let origin = DNS_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -337,6 +505,7 @@ impl TryFromGigantoRecord for Dns {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                origin,
             },
             time,
         ))
@@ -356,6 +525,7 @@ impl TryFromGigantoRecord for MalformedDns {
     // Network event records intentionally mirror Giganto field names.
     #[allow(clippy::similar_names, clippy::too_many_lines)]
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        MALFORMED_DNS_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -465,6 +635,7 @@ impl TryFromGigantoRecord for MalformedDns {
             .context("invalid resp_bytes")?;
         let query_body = parse_hex_body(rec.get(23).context("missing query_body")?)?;
         let resp_body = parse_hex_body(rec.get(24).context("missing resp_body")?)?;
+        let origin = MALFORMED_DNS_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -491,6 +662,7 @@ impl TryFromGigantoRecord for MalformedDns {
                 resp_bytes,
                 query_body,
                 resp_body,
+                origin,
             },
             time,
         ))
@@ -500,6 +672,7 @@ impl TryFromGigantoRecord for MalformedDns {
 impl TryFromGigantoRecord for Http {
     #[allow(clippy::too_many_lines)]
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        HTTP_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -656,14 +829,8 @@ impl TryFromGigantoRecord for Http {
         } else {
             return Err(giganto_import_error!("missing cache_control"));
         };
-        let filenames = if let Some(filenames) = rec.get(29) {
-            filenames
-                .split(',')
-                .map(std::string::ToString::to_string)
-                .collect()
-        } else {
-            return Err(giganto_import_error!("missing filenames"));
-        };
+        let filenames = parse_comma_separated(rec.get(29).context("missing filenames")?)
+            .context("invalid filenames")?;
         let mime_types = if let Some(mime_types) = rec.get(30) {
             mime_types
                 .split(',')
@@ -686,6 +853,9 @@ impl TryFromGigantoRecord for Http {
         let accept_encoding = rec.get(36).context("missing accept_encoding")?.to_string();
         let accept_language = rec.get(37).context("missing accept_language")?.to_string();
         let pragma = rec.get(38).context("missing pragma")?.to_string();
+        let file_sha256 = parse_comma_separated(rec.get(39).context("missing file_sha256")?)
+            .context("invalid file_sha256")?;
+        let origin = HTTP_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -726,6 +896,8 @@ impl TryFromGigantoRecord for Http {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                file_sha256,
+                origin,
             },
             time,
         ))
@@ -735,6 +907,7 @@ impl TryFromGigantoRecord for Http {
 impl TryFromGigantoRecord for Rdp {
     #[allow(clippy::too_many_lines)]
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        RDP_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -813,6 +986,7 @@ impl TryFromGigantoRecord for Rdp {
         } else {
             return Err(giganto_import_error!("missing cookie"));
         };
+        let origin = RDP_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -828,6 +1002,7 @@ impl TryFromGigantoRecord for Rdp {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                origin,
             },
             time,
         ))
@@ -837,6 +1012,7 @@ impl TryFromGigantoRecord for Rdp {
 #[allow(clippy::too_many_lines)]
 impl TryFromGigantoRecord for Smtp {
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        SMTP_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -944,6 +1120,8 @@ impl TryFromGigantoRecord for Smtp {
         } else {
             return Err(giganto_import_error!("missing state"));
         };
+        let message_sha256 = parse_text(rec.get(20).context("missing message_sha256")?);
+        let origin = SMTP_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -965,6 +1143,8 @@ impl TryFromGigantoRecord for Smtp {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                message_sha256,
+                origin,
             },
             time,
         ))
@@ -974,6 +1154,7 @@ impl TryFromGigantoRecord for Smtp {
 impl TryFromGigantoRecord for Ntlm {
     #[allow(clippy::too_many_lines)]
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        NTLM_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -1071,6 +1252,7 @@ impl TryFromGigantoRecord for Ntlm {
         } else {
             return Err(giganto_import_error!("missing success"));
         };
+        let origin = NTLM_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -1090,6 +1272,7 @@ impl TryFromGigantoRecord for Ntlm {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                origin,
             },
             time,
         ))
@@ -1100,6 +1283,7 @@ impl TryFromGigantoRecord for Ntlm {
 #[allow(clippy::too_many_lines, clippy::similar_names)]
 impl TryFromGigantoRecord for Kerberos {
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        KERBEROS_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -1224,31 +1408,23 @@ impl TryFromGigantoRecord for Kerberos {
             return Err(giganto_import_error!("missing sname"));
         };
 
-        let (msg_type, preauth, req_etypes, enc_part_etype, ticket_etype) = if has_appended_columns(
-            rec,
-            KERBEROS_IDENTIFICATION_FIRST_COLUMN,
-            KERBEROS_IDENTIFICATION_COLUMNS,
-        )? {
-            let msg_type = rec
-                .get(22)
-                .context("missing msg_type")?
-                .parse::<u8>()
-                .context("invalid msg_type")?;
-            let preauth = rec
-                .get(23)
-                .context("missing preauth")?
-                .parse::<u8>()
-                .context("invalid preauth")?;
-            let req_etypes = parse_comma_separated(rec.get(24).context("missing req_etypes")?)
-                .context("invalid req_etypes")?;
-            let enc_part_etype = parse_optional(rec.get(25).context("missing enc_part_etype")?)
-                .context("invalid enc_part_etype")?;
-            let ticket_etype = parse_optional(rec.get(26).context("missing ticket_etype")?)
-                .context("invalid ticket_etype")?;
-            (msg_type, preauth, req_etypes, enc_part_etype, ticket_etype)
-        } else {
-            (0, 0, Vec::new(), None, None)
-        };
+        let msg_type = rec
+            .get(22)
+            .context("missing msg_type")?
+            .parse::<u8>()
+            .context("invalid msg_type")?;
+        let preauth = rec
+            .get(23)
+            .context("missing preauth")?
+            .parse::<u8>()
+            .context("invalid preauth")?;
+        let req_etypes = parse_comma_separated(rec.get(24).context("missing req_etypes")?)
+            .context("invalid req_etypes")?;
+        let enc_part_etype = parse_optional(rec.get(25).context("missing enc_part_etype")?)
+            .context("invalid enc_part_etype")?;
+        let ticket_etype = parse_optional(rec.get(26).context("missing ticket_etype")?)
+            .context("invalid ticket_etype")?;
+        let origin = KERBEROS_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -1277,6 +1453,7 @@ impl TryFromGigantoRecord for Kerberos {
                 req_etypes,
                 enc_part_etype,
                 ticket_etype,
+                origin,
             },
             time,
         ))
@@ -1286,6 +1463,7 @@ impl TryFromGigantoRecord for Kerberos {
 #[allow(clippy::too_many_lines)]
 impl TryFromGigantoRecord for Ssh {
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        SSH_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -1423,6 +1601,7 @@ impl TryFromGigantoRecord for Ssh {
         } else {
             return Err(giganto_import_error!("missing server_shka"));
         };
+        let origin = SSH_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -1450,6 +1629,7 @@ impl TryFromGigantoRecord for Ssh {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                origin,
             },
             time,
         ))
@@ -1459,6 +1639,7 @@ impl TryFromGigantoRecord for Ssh {
 impl TryFromGigantoRecord for DceRpc {
     #[allow(clippy::too_many_lines)]
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        DCE_RPC_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -1560,6 +1741,7 @@ impl TryFromGigantoRecord for DceRpc {
         };
         let request = parse_comma_separated(rec.get(14).context("missing request")?)
             .context("invalid request")?;
+        let origin = DCE_RPC_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -1576,6 +1758,7 @@ impl TryFromGigantoRecord for DceRpc {
                 resp_l2_bytes,
                 context,
                 request,
+                origin,
             },
             time,
         ))
@@ -1585,6 +1768,7 @@ impl TryFromGigantoRecord for DceRpc {
 #[allow(clippy::too_many_lines)]
 impl TryFromGigantoRecord for Ftp {
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        FTP_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -1668,79 +1852,9 @@ impl TryFromGigantoRecord for Ftp {
             return Err(giganto_import_error!("missing password"));
         };
 
-        let commands = if let Some(commands_str) = rec.get(15) {
-            parse_parenthesized_tuples(commands_str, |inner| {
-                // Split first 2 fields (command, reply_code) from the front
-                let front_parts: Vec<&str> = inner.splitn(3, ',').collect();
-                let command = (*front_parts
-                    .first()
-                    .ok_or_else(|| giganto_import_error!("missing command"))?)
-                .to_string();
-                let reply_code = (*front_parts
-                    .get(1)
-                    .ok_or_else(|| giganto_import_error!("missing reply code"))?)
-                .to_string();
-                let rest = front_parts
-                    .get(2)
-                    .ok_or_else(|| giganto_import_error!("missing remaining fields"))?;
-
-                // Split last 7 fields from the back, leaving reply_msg in the middle
-                let back_parts: Vec<&str> = rest.rsplitn(8, ',').collect();
-
-                let reply_msg = (*back_parts
-                    .get(7)
-                    .ok_or_else(|| giganto_import_error!("missing reply message"))?)
-                .to_string();
-                let data_passive = back_parts
-                    .get(6)
-                    .ok_or_else(|| giganto_import_error!("missing data passive"))?
-                    .parse::<bool>()
-                    .context("invalid data passive")?;
-                let data_orig_addr = back_parts
-                    .get(5)
-                    .ok_or_else(|| giganto_import_error!("missing data source address"))?
-                    .parse::<IpAddr>()
-                    .context("invalid data source address")?;
-                let data_resp_addr = back_parts
-                    .get(4)
-                    .ok_or_else(|| giganto_import_error!("missing data response address"))?
-                    .parse::<IpAddr>()
-                    .context("invalid data response address")?;
-                let data_resp_port = back_parts
-                    .get(3)
-                    .ok_or_else(|| giganto_import_error!("missing data response port"))?
-                    .parse::<u16>()
-                    .context("invalid data response port")?;
-                let file = (*back_parts
-                    .get(2)
-                    .ok_or_else(|| giganto_import_error!("missing file"))?)
-                .to_string();
-                let file_size = back_parts
-                    .get(1)
-                    .ok_or_else(|| giganto_import_error!("missing file size"))?
-                    .parse::<u64>()
-                    .context("invalid file size")?;
-                let file_id = (*back_parts
-                    .first()
-                    .ok_or_else(|| giganto_import_error!("missing file ID"))?)
-                .to_string();
-
-                Ok(FtpCommand {
-                    command,
-                    reply_code,
-                    reply_msg,
-                    data_passive,
-                    data_orig_addr,
-                    data_resp_addr,
-                    data_resp_port,
-                    file,
-                    file_size,
-                    file_id,
-                })
-            })?
-        } else {
-            return Err(giganto_import_error!("missing commands"));
-        };
+        let commands = parse_ftp_commands(rec.get(15).context("missing commands")?)
+            .context("invalid commands")?;
+        let origin = FTP_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -1758,15 +1872,106 @@ impl TryFromGigantoRecord for Ftp {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                origin,
             },
             time,
         ))
     }
 }
 
+/// Parses the command list of an FTP line, `(...),(...)`.
+///
+/// Exactly one parenthesis is removed at each end, so that one belonging to a
+/// value is kept.
+fn parse_ftp_commands(s: &str) -> Result<Vec<FtpCommand>> {
+    if s == "-" || s.is_empty() {
+        return Ok(Vec::new());
+    }
+    s.strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .context("the command list is not enclosed in parentheses")?
+        .split("),(")
+        .enumerate()
+        .map(|(index, command)| {
+            parse_ftp_command(command)
+                .with_context(|| format!("command {}", index + 1))
+                .map_err(super::GigantoImportError::from)
+        })
+        .collect()
+}
+
+/// Parses one FTP command, without its enclosing parentheses.
+fn parse_ftp_command(s: &str) -> Result<FtpCommand> {
+    let elements: Vec<&str> = s.split(',').collect();
+    let &[
+        command,
+        reply_code,
+        reply_msg,
+        data_passive,
+        data_orig_addr,
+        data_resp_addr,
+        data_resp_port,
+        file,
+        file_size,
+        file_id,
+        time,
+        file_sha256,
+        user,
+    ] = elements.as_slice()
+    else {
+        return Err(giganto_import_error!(
+            "expected 13 elements, got {}",
+            elements.len()
+        ));
+    };
+
+    Ok(FtpCommand {
+        command: command.to_string(),
+        reply_code: reply_code.to_string(),
+        reply_msg: unescape_ftp_element(reply_msg).context("invalid reply message")?,
+        data_passive: data_passive
+            .parse::<bool>()
+            .context("invalid data passive")?,
+        data_orig_addr: data_orig_addr
+            .parse::<IpAddr>()
+            .context("invalid data source address")?,
+        data_resp_addr: data_resp_addr
+            .parse::<IpAddr>()
+            .context("invalid data response address")?,
+        data_resp_port: parse_decimal(data_resp_port).context("invalid data response port")?,
+        file: unescape_ftp_element(file).context("invalid file")?,
+        file_size: parse_decimal(file_size).context("invalid file size")?,
+        file_id: file_id.to_string(),
+        time: parse_giganto_rfc3339_timestamp_ns(time).context("invalid time")?,
+        file_sha256: parse_text(file_sha256),
+        // Only an empty name is written as `-`, which has no escape sequence.
+        user: unescape_ftp_element(&parse_text(user)).context("invalid user")?,
+    })
+}
+
+/// Reverses, in one pass, the escaping of an FTP command's element.
+fn unescape_ftp_element(s: &str) -> Result<String> {
+    let mut parts = s.split('%');
+    let mut value = String::with_capacity(s.len());
+    value.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        let (escaped, rest) = FTP_ESCAPES
+            .iter()
+            .find_map(|&(code, escaped)| Some((escaped, part.strip_prefix(code)?)))
+            .with_context(|| {
+                let code: String = part.chars().take(2).collect();
+                format!("invalid escape sequence \"%{code}\"")
+            })?;
+        value.push(escaped);
+        value.push_str(rest);
+    }
+    Ok(value)
+}
+
 #[allow(clippy::too_many_lines)]
 impl TryFromGigantoRecord for Mqtt {
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        MQTT_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -1871,6 +2076,7 @@ impl TryFromGigantoRecord for Mqtt {
         };
         let suback_reason = parse_comma_separated(rec.get(18).context("missing suback_reason")?)
             .context("invalid suback_reason")?;
+        let origin = MQTT_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -1891,6 +2097,7 @@ impl TryFromGigantoRecord for Mqtt {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                origin,
             },
             time,
         ))
@@ -1900,6 +2107,7 @@ impl TryFromGigantoRecord for Mqtt {
 #[allow(clippy::too_many_lines)]
 impl TryFromGigantoRecord for Ldap {
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        LDAP_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -2022,6 +2230,12 @@ impl TryFromGigantoRecord for Ldap {
         } else {
             return Err(giganto_import_error!("missing argument"));
         };
+        let times = parse_list(
+            rec.get(20).context("missing times")?,
+            parse_giganto_rfc3339_timestamp_ns,
+        )
+        .context("invalid times")?;
+        let origin = LDAP_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -2043,6 +2257,8 @@ impl TryFromGigantoRecord for Ldap {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                times,
+                origin,
             },
             time,
         ))
@@ -2052,6 +2268,7 @@ impl TryFromGigantoRecord for Ldap {
 #[allow(clippy::too_many_lines)]
 impl TryFromGigantoRecord for Tls {
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        TLS_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -2229,6 +2446,8 @@ impl TryFromGigantoRecord for Tls {
         } else {
             return Err(giganto_import_error!("missing last_alert"));
         };
+        let ja4 = parse_text(rec.get(34).context("missing ja4")?);
+        let origin = TLS_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -2264,6 +2483,8 @@ impl TryFromGigantoRecord for Tls {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                ja4,
+                origin,
             },
             time,
         ))
@@ -2273,6 +2494,7 @@ impl TryFromGigantoRecord for Tls {
 #[allow(clippy::too_many_lines)]
 impl TryFromGigantoRecord for Smb {
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        SMB_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -2346,7 +2568,7 @@ impl TryFromGigantoRecord for Smb {
             return Err(giganto_import_error!("missing destination l2 bytes"));
         };
         let command = if let Some(command) = rec.get(13) {
-            command.parse::<u8>().context("invalid command")?
+            command.parse::<u16>().context("invalid command")?
         } else {
             return Err(giganto_import_error!("missing command"));
         };
@@ -2377,11 +2599,7 @@ impl TryFromGigantoRecord for Smb {
         } else {
             return Err(giganto_import_error!("missing resource_type"));
         };
-        let fid = if let Some(fid) = rec.get(19) {
-            fid.parse::<u16>().context("invalid fid")?
-        } else {
-            return Err(giganto_import_error!("missing fid"));
-        };
+        let fid = parse_hex_array(rec.get(19).context("missing fid")?).context("invalid fid")?;
         let create_time = if let Some(create_time) = rec.get(20) {
             create_time.parse::<i64>().context("invalid create_time")?
         } else {
@@ -2402,6 +2620,50 @@ impl TryFromGigantoRecord for Smb {
         } else {
             return Err(giganto_import_error!("missing change_time"));
         };
+        let dialect = parse_decimal::<u16>(rec.get(24).context("missing dialect")?)
+            .context("invalid dialect")?;
+        let status = parse_decimal::<u32>(rec.get(25).context("missing status")?)
+            .context("invalid status")?;
+        let session_id = parse_decimal::<u64>(rec.get(26).context("missing session_id")?)
+            .context("invalid session_id")?;
+        let tree_id = parse_decimal::<u32>(rec.get(27).context("missing tree_id")?)
+            .context("invalid tree_id")?;
+        let user = parse_text(rec.get(28).context("missing user")?);
+        let domain = parse_text(rec.get(29).context("missing domain")?);
+        let desired_access = parse_decimal::<u32>(rec.get(30).context("missing desired_access")?)
+            .context("invalid desired_access")?;
+        let create_disposition =
+            parse_decimal::<u32>(rec.get(31).context("missing create_disposition")?)
+                .context("invalid create_disposition")?;
+        let create_action = parse_decimal::<u32>(rec.get(32).context("missing create_action")?)
+            .context("invalid create_action")?;
+        let read_bytes = parse_decimal::<u64>(rec.get(33).context("missing read_bytes")?)
+            .context("invalid read_bytes")?;
+        let write_bytes = parse_decimal::<u64>(rec.get(34).context("missing write_bytes")?)
+            .context("invalid write_bytes")?;
+        let new_file_name = parse_text(rec.get(35).context("missing new_file_name")?);
+        let deleted = rec
+            .get(36)
+            .context("missing deleted")?
+            .parse::<bool>()
+            .context("invalid deleted")?;
+        let encrypted = rec
+            .get(37)
+            .context("missing encrypted")?
+            .parse::<bool>()
+            .context("invalid encrypted")?;
+        let continued = rec
+            .get(38)
+            .context("missing continued")?
+            .parse::<bool>()
+            .context("invalid continued")?;
+        let previous_session_id =
+            parse_decimal::<u64>(rec.get(39).context("missing previous_session_id")?)
+                .context("invalid previous_session_id")?;
+        let server_guid = parse_hex_array(rec.get(40).context("missing server_guid")?)
+            .context("invalid server_guid")?;
+        let origin = SMB_TRAILING.origin(rec)?;
+
         Ok((
             Self {
                 orig_addr,
@@ -2426,6 +2688,24 @@ impl TryFromGigantoRecord for Smb {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                dialect,
+                status,
+                session_id,
+                tree_id,
+                user,
+                domain,
+                desired_access,
+                create_disposition,
+                create_action,
+                read_bytes,
+                write_bytes,
+                new_file_name,
+                deleted,
+                encrypted,
+                continued,
+                previous_session_id,
+                server_guid,
+                origin,
             },
             time,
         ))
@@ -2435,6 +2715,7 @@ impl TryFromGigantoRecord for Smb {
 impl TryFromGigantoRecord for Nfs {
     #[allow(clippy::too_many_lines)]
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        NFS_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -2523,6 +2804,7 @@ impl TryFromGigantoRecord for Nfs {
         } else {
             return Err(giganto_import_error!("missing write_files"));
         };
+        let origin = NFS_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -2539,6 +2821,7 @@ impl TryFromGigantoRecord for Nfs {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                origin,
             },
             time,
         ))
@@ -2549,6 +2832,7 @@ impl TryFromGigantoRecord for Bootp {
     // Network event records intentionally mirror Giganto field names.
     #[allow(clippy::too_many_lines, clippy::similar_names)]
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        BOOTP_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -2675,6 +2959,7 @@ impl TryFromGigantoRecord for Bootp {
         } else {
             return Err(giganto_import_error!("missing file"));
         };
+        let origin = BOOTP_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -2700,6 +2985,7 @@ impl TryFromGigantoRecord for Bootp {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                origin,
             },
             time,
         ))
@@ -2710,6 +2996,7 @@ impl TryFromGigantoRecord for Dhcp {
     // Network event records intentionally mirror Giganto field names.
     #[allow(clippy::too_many_lines, clippy::similar_names)]
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        DHCP_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -2913,6 +3200,12 @@ impl TryFromGigantoRecord for Dhcp {
         let file = rec.get(40).context("missing file")?.to_string();
         let ip_ttl =
             parse_optional(rec.get(41).context("missing ip_ttl")?).context("invalid ip_ttl")?;
+        let option_codes = parse_list(rec.get(42).context("missing option_codes")?, parse_decimal)
+            .context("invalid option_codes")?;
+        let max_msg_size =
+            parse_optional_with(rec.get(43).context("missing max_msg_size")?, parse_decimal)
+                .context("invalid max_msg_size")?;
+        let origin = DHCP_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -2956,6 +3249,9 @@ impl TryFromGigantoRecord for Dhcp {
                 sname,
                 file,
                 ip_ttl,
+                option_codes,
+                max_msg_size,
+                origin,
             },
             time,
         ))
@@ -3062,6 +3358,7 @@ impl TryFromGigantoRecord for Radius {
     // Network event records intentionally mirror Giganto field names.
     #[allow(clippy::too_many_lines, clippy::similar_names)]
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        RADIUS_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -3212,6 +3509,30 @@ impl TryFromGigantoRecord for Radius {
         let acct_session_id =
             parse_comma_separated(rec.get(32).context("missing acct_session_id")?)
                 .context("invalid acct_session_id")?;
+        let acct_session_time = parse_optional_with(
+            rec.get(33).context("missing acct_session_time")?,
+            parse_decimal,
+        )
+        .context("invalid acct_session_time")?;
+        let acct_terminate_cause = parse_optional_with(
+            rec.get(34).context("missing acct_terminate_cause")?,
+            parse_decimal,
+        )
+        .context("invalid acct_terminate_cause")?;
+        let framed_ipv6_addrs =
+            parse_comma_separated(rec.get(35).context("missing framed_ipv6_addrs")?)
+                .context("invalid framed_ipv6_addrs")?;
+        let framed_ipv6_prefixes = parse_list(
+            rec.get(36).context("missing framed_ipv6_prefixes")?,
+            parse_ipv6_prefix,
+        )
+        .context("invalid framed_ipv6_prefixes")?;
+        let framed_interface_id = parse_optional_with(
+            rec.get(37).context("missing framed_interface_id")?,
+            parse_hex_array,
+        )
+        .context("invalid framed_interface_id")?;
+        let origin = RADIUS_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -3246,6 +3567,12 @@ impl TryFromGigantoRecord for Radius {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                acct_session_time,
+                acct_terminate_cause,
+                framed_ipv6_addrs,
+                framed_ipv6_prefixes,
+                framed_interface_id,
+                origin,
             },
             time,
         ))
@@ -3255,6 +3582,7 @@ impl TryFromGigantoRecord for Radius {
 impl TryFromGigantoRecord for Icmp {
     #[allow(clippy::too_many_lines)]
     fn try_from_giganto_record(rec: &csv::StringRecord) -> Result<(Self, i64)> {
+        ICMP_TRAILING.require(rec)?;
         let time: i64 = if let Some(timestamp) = rec.get(0) {
             parse_giganto_epoch_decimal_timestamp_ns(timestamp)?
         } else {
@@ -3342,6 +3670,7 @@ impl TryFromGigantoRecord for Icmp {
         };
         let payload = parse_hex_payload(rec.get(16).context("missing payload")?)
             .context("invalid payload")?;
+        let origin = ICMP_TRAILING.origin(rec)?;
 
         Ok((
             Self {
@@ -3360,6 +3689,7 @@ impl TryFromGigantoRecord for Icmp {
                 seq_num,
                 data_len,
                 payload,
+                origin,
             },
             time,
         ))

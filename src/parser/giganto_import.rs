@@ -1,8 +1,11 @@
+#[cfg(test)]
+mod export_tests;
 mod network;
 mod sysmon;
 #[cfg(test)]
 mod tests;
 
+use std::net::Ipv6Addr;
 use std::str::FromStr;
 
 use anyhow::{Context, anyhow};
@@ -112,29 +115,84 @@ fn parse_mac_address(s: &str) -> GigantoImportResult<Option<[u8; 6]>> {
     Ok(Some(mac))
 }
 
-/// Returns whether a record carries the `count` columns appended at
-/// `first`, after the columns an older export ended with.
-///
-/// A record that ends at `first` predates them. One that has only some of
-/// them is an error, since none of their values can be trusted; columns
-/// past them are ignored, like any trailing column the import does not read.
-fn has_appended_columns(
-    rec: &StringRecord,
-    first: usize,
-    count: usize,
-) -> GigantoImportResult<bool> {
-    let len = rec.len();
-    if len <= first {
-        Ok(false)
-    } else if len >= first + count {
-        Ok(true)
+/// Parses a text column, where `-` stands for the empty string.
+fn parse_text(s: &str) -> String {
+    if s == "-" {
+        String::new()
     } else {
-        Err(anyhow!(
-            "record has {len} columns; expected {first}, or at least {}",
-            first + count
-        )
-        .into())
+        s.to_string()
     }
+}
+
+/// Parses an unsigned decimal integer.
+///
+/// `parse` also accepts a leading `+`, which Giganto never writes.
+fn parse_decimal<T>(s: &str) -> GigantoImportResult<T>
+where
+    T: FromStr,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(anyhow!("{s:?} is not a decimal number").into());
+    }
+    s.parse()
+        .with_context(|| format!("{s:?} is not in range"))
+        .map_err(GigantoImportError::from)
+}
+
+/// Parses an optional value with `parse_item`, where `-` stands for `None`.
+fn parse_optional_with<T, F>(s: &str, parse_item: F) -> GigantoImportResult<Option<T>>
+where
+    F: Fn(&str) -> GigantoImportResult<T>,
+{
+    if s == "-" {
+        Ok(None)
+    } else {
+        parse_item(s).map(Some)
+    }
+}
+
+/// Parses values joined with `,` with `parse_item`, where `-` stands for an
+/// empty list.
+fn parse_list<T, F>(s: &str, parse_item: F) -> GigantoImportResult<Vec<T>>
+where
+    F: Fn(&str) -> GigantoImportResult<T>,
+{
+    if s == "-" {
+        Ok(Vec::new())
+    } else {
+        s.split(',').map(parse_item).collect()
+    }
+}
+
+/// Parses `N` bytes written as `2 * N` hexadecimal digits without separators.
+fn parse_hex_array<const N: usize>(s: &str) -> GigantoImportResult<[u8; N]> {
+    // `from_str_radix` also accepts a leading `+`, which is not a hex digit,
+    // so the digits are checked first.
+    if s.len() != 2 * N || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(anyhow!("{s:?} is not {} hexadecimal digits", 2 * N).into());
+    }
+    let mut bytes = [0_u8; N];
+    let (pairs, _) = s.as_bytes().as_chunks::<2>();
+    for (byte, digits) in bytes.iter_mut().zip(pairs) {
+        let digits = std::str::from_utf8(digits).context("invalid hexadecimal digits")?;
+        *byte = u8::from_str_radix(digits, 16).context("invalid hexadecimal digits")?;
+    }
+    Ok(bytes)
+}
+
+/// Parses an IPv6 prefix written as `address/length`.
+///
+/// The length is not held to 128, since Giganto exports whatever byte the
+/// captured attribute carried.
+fn parse_ipv6_prefix(s: &str) -> GigantoImportResult<(Ipv6Addr, u8)> {
+    let (address, length) = s
+        .split_once('/')
+        .with_context(|| format!("{s:?} is not an address and a length"))?;
+    let address = address
+        .parse()
+        .with_context(|| format!("invalid address {address:?}"))?;
+    Ok((address, parse_decimal(length).context("invalid length")?))
 }
 
 fn parse_post_body(s: &str) -> Vec<u8> {

@@ -3,8 +3,8 @@ use std::net::IpAddr;
 use csv::ReaderBuilder;
 use csv::StringRecord;
 use giganto_client::ingest::network::{
-    Conn, DceRpc, Dns, DnsRecordData, DnsResourceRecord, Ftp, Http, Kerberos, Ldap, Ntlm, Rdp,
-    Smtp, Ssh, Tls,
+    CaptureOrigin, Conn, DceRpc, Dns, DnsRecordData, DnsResourceRecord, Ftp, Http, Kerberos, Ldap,
+    Ntlm, Rdp, Smtp, Ssh, Tls,
 };
 
 use super::TryFromZeekRecord;
@@ -17,7 +17,11 @@ fn zeek_conn() {
 
     let rec = stringrecord(data);
 
-    assert!(Conn::try_from_zeek_record(&rec).is_ok());
+    let (conn, _) = Conn::try_from_zeek_record(&rec).unwrap();
+    assert!(!conn.continued);
+    assert_eq!(conn.orig_missed_bytes, 0);
+    assert_eq!(conn.resp_missed_bytes, 0);
+    assert_eq!(conn.origin, CaptureOrigin::default());
 }
 
 #[test]
@@ -34,6 +38,16 @@ fn zeek_http() {
     assert_eq!(http.accept_encoding, "");
     assert_eq!(http.accept_language, "");
     assert_eq!(http.pragma, "");
+    assert_eq!(http.file_sha256.len(), http.filenames.len());
+    assert_eq!(http.origin, CaptureOrigin::default());
+}
+
+#[test]
+fn zeek_http_has_an_empty_hash_for_each_file() {
+    let line = "1669773412.689790\tCHhAvVGS1DHFjwGM9\t127.0.0.1\t42960\t127.0.0.1\t80\t1\tPOST\t-\t/\t-\t-\t-\t-\t0\t0\t-\t-\t-\t-\t(empty)\t-\t-\t-\tF1,F2\ta.txt,b.txt\ttext/plain\tF3\tc.txt\ttext/plain";
+    let (http, _) = Http::try_from_zeek_record(&stringrecord(line)).unwrap();
+    assert_eq!(http.filenames, ["a.txt", "b.txt", "c.txt"]);
+    assert_eq!(http.file_sha256, ["", "", ""]);
 }
 
 #[test]
@@ -43,7 +57,8 @@ fn zeek_rdp() {
 
     let rec = stringrecord(data);
 
-    assert!(Rdp::try_from_zeek_record(&rec).is_ok());
+    let (rdp, _) = Rdp::try_from_zeek_record(&rec).unwrap();
+    assert_eq!(rdp.origin, CaptureOrigin::default());
 }
 
 #[test]
@@ -53,7 +68,9 @@ fn zeek_smtp() {
 
     let rec = stringrecord(data);
 
-    assert!(Smtp::try_from_zeek_record(&rec).is_ok());
+    let (smtp, _) = Smtp::try_from_zeek_record(&rec).unwrap();
+    assert_eq!(smtp.message_sha256, "");
+    assert_eq!(smtp.origin, CaptureOrigin::default());
 }
 
 #[test]
@@ -119,6 +136,7 @@ fn assert_zeek_dns_sections_absent(dns: &Dns) {
     assert!(!dns.ad_flag);
     assert!(!dns.cd_flag);
     assert_eq!(dns.edns, None);
+    assert_eq!(dns.origin, CaptureOrigin::default());
 }
 
 #[test]
@@ -255,7 +273,8 @@ fn zeek_ntlm() {
 
     let rec = stringrecord(data);
 
-    assert!(Ntlm::try_from_zeek_record(&rec).is_ok());
+    let (ntlm, _) = Ntlm::try_from_zeek_record(&rec).unwrap();
+    assert_eq!(ntlm.origin, CaptureOrigin::default());
 }
 
 #[test]
@@ -286,6 +305,7 @@ fn zeek_kerberos() {
     assert_eq!(kerberos.req_etypes, [] as [i32; 0]);
     assert_eq!(kerberos.enc_part_etype, None);
     assert_eq!(kerberos.ticket_etype, None);
+    assert_eq!(kerberos.origin, CaptureOrigin::default());
 }
 
 #[test]
@@ -295,7 +315,8 @@ fn zeek_ssh() {
 
     let rec = stringrecord(data);
 
-    assert!(Ssh::try_from_zeek_record(&rec).is_ok());
+    let (ssh, _) = Ssh::try_from_zeek_record(&rec).unwrap();
+    assert_eq!(ssh.origin, CaptureOrigin::default());
 }
 
 #[test]
@@ -305,7 +326,8 @@ fn zeek_dce_rpc() {
 
     let rec = stringrecord(data);
 
-    assert!(DceRpc::try_from_zeek_record(&rec).is_ok());
+    let (dce_rpc, _) = DceRpc::try_from_zeek_record(&rec).unwrap();
+    assert_eq!(dce_rpc.origin, CaptureOrigin::default());
 }
 
 #[test]
@@ -315,7 +337,12 @@ fn zeek_ftp() {
 
     let rec = stringrecord(data);
 
-    assert!(Ftp::try_from_zeek_record(&rec).is_ok());
+    let (ftp, _) = Ftp::try_from_zeek_record(&rec).unwrap();
+    assert_eq!(ftp.commands.len(), 1);
+    assert_eq!(ftp.commands[0].time, 0);
+    assert_eq!(ftp.commands[0].file_sha256, "");
+    assert_eq!(ftp.commands[0].user, "");
+    assert_eq!(ftp.origin, CaptureOrigin::default());
 }
 
 #[test]
@@ -325,7 +352,9 @@ fn zeek_ldap() {
 
     let rec = stringrecord(data);
 
-    assert!(Ldap::try_from_zeek_record(&rec).is_ok());
+    let (ldap, _) = Ldap::try_from_zeek_record(&rec).unwrap();
+    assert_eq!(ldap.times, [] as [i64; 0]);
+    assert_eq!(ldap.origin, CaptureOrigin::default());
 }
 
 #[test]
@@ -335,7 +364,9 @@ fn zeek_tls() {
 
     let rec = stringrecord(data);
 
-    assert!(Tls::try_from_zeek_record(&rec).is_ok());
+    let (tls, _) = Tls::try_from_zeek_record(&rec).unwrap();
+    assert_eq!(tls.ja4, "");
+    assert_eq!(tls.origin, CaptureOrigin::default());
 }
 
 fn stringrecord(data: &str) -> StringRecord {

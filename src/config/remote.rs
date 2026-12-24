@@ -661,6 +661,8 @@ start = "end"
             "ssdp",
             "dhcpv6",
             "llmnr",
+            "endpoint_verdict",
+            "ndp",
         ] {
             let (key, reason) = invalid_key(&with_collector(kind, "/var/log/app.log"));
             assert_eq!(key, "collectors[0].kind", "kind {kind:?}");
