@@ -4,6 +4,20 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.32.0](https://github.com/aicers/reproduce/compare/0.31.0...0.32.0) - 2026-12-24
+
+### Added
+
+- [**breaking**] require Giganto 0.42.0 and import its new network record columns ([#1161](https://github.com/aicers/reproduce/pull/1161))
+
+### Fixed
+
+- raise Giganto QUIC transport limits for ML-DSA-87 handshakes ([#1156](https://github.com/aicers/reproduce/pull/1156))
+
+### Other
+
+- update shared instruction blocks to 0.7.4 ([#1160](https://github.com/aicers/reproduce/pull/1160))
+
 ## [0.31.0](https://github.com/aicers/reproduce/compare/0.30.0...0.31.0) - 2026-12-11
 
 ### Added
