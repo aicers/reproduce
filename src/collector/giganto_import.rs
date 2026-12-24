@@ -129,7 +129,7 @@ where
                             }
                             Err(e) => {
                                 self.failed_cnt += 1;
-                                warn!("Failed to convert data #{}: {e}", next_pos.line());
+                                warn!("Failed to convert data #{}: {e:#}", next_pos.line());
                             }
                         }
                     }
@@ -197,12 +197,13 @@ mod tests {
 
     use super::*;
 
-    // Two distinct Conn Giganto-exported records (tab-separated, 17 fields each).
+    // Two distinct Conn Giganto-exported records (tab-separated, 23 fields each).
     // Fields: timestamp, skipped, orig_addr, orig_port, resp_addr, resp_port,
     // proto, conn_state, start_time, duration, service, orig_bytes, resp_bytes,
-    // orig_pkts, resp_pkts, orig_l2_bytes, resp_l2_bytes
-    const MIGR_CONN_1: &str = "1669773412.655728000\tsrc1\t192.168.1.77\t57655\t209.197.168.151\t1024\t6\tSF\t2022-11-30T01:56:52.655728000+00:00\t2256935000\tirc-dcc-data\t124\t42208\t28\t43\t1592\t44452";
-    const MIGR_CONN_2: &str = "1669773413.000000000\tsrc2\t10.0.0.1\t12345\t8.8.8.8\t443\t6\tSF\t2022-11-30T01:56:53.000000000+00:00\t123456000\t-\t0\t1500\t1\t1\t52\t1552";
+    // orig_pkts, resp_pkts, orig_l2_bytes, resp_l2_bytes, continued,
+    // orig_missed_bytes, resp_missed_bytes, input_port, channel_vlan, vlan
+    const MIGR_CONN_1: &str = "1669773412.655728000\tsrc1\t192.168.1.77\t57655\t209.197.168.151\t1024\t6\tSF\t2022-11-30T01:56:52.655728000+00:00\t2256935000\tirc-dcc-data\t124\t42208\t28\t43\t1592\t44452\tfalse\t0\t0\t-\t-\t-";
+    const MIGR_CONN_2: &str = "1669773413.000000000\tsrc2\t10.0.0.1\t12345\t8.8.8.8\t443\t6\tSF\t2022-11-30T01:56:53.000000000+00:00\t123456000\t-\t0\t1500\t1\t1\t52\t1552\tfalse\t0\t0\t-\t-\t-";
 
     fn make_conn_collector(
         lines: &[&str],
@@ -386,6 +387,22 @@ mod tests {
             .expect("draining collector should succeed")
             .is_some()
         {}
+        assert_eq!(collector.stats(), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn giganto_import_collector_refuses_a_line_in_the_previous_format_and_continues() {
+        // The 17 columns an earlier Giganto wrote.
+        let previous = MIGR_CONN_1.split('\t').take(17).collect::<Vec<_>>();
+        let (mut collector, _dir) = make_conn_collector(&[&previous.join("\t"), MIGR_CONN_2], 0);
+
+        let batch = collector
+            .next_batch()
+            .await
+            .expect("a refused line should not abort the collector")
+            .expect("the line after the refused one should be collected");
+        assert_eq!(batch.events.len(), 1);
+        assert!(collector.next_batch().await.expect("next_batch").is_none());
         assert_eq!(collector.stats(), (1, 1));
     }
 

@@ -5,9 +5,9 @@ use csv::ReaderBuilder;
 use csv::StringRecord;
 use giganto_client::ingest::{
     network::{
-        Bootp, Conn, DceRpc, Dhcp, Dns, DnsEdns, DnsEdnsOption, DnsRecordData, DnsResourceRecord,
-        Ftp, Http, Icmp, Kerberos, Ldap, MalformedDns, Mqtt, Nfs, Ntlm, Radius, Rdp, Smb, Smtp,
-        Ssh, Tls,
+        Bootp, CaptureOrigin, Conn, DceRpc, Dhcp, Dns, DnsEdns, DnsEdnsOption, DnsRecordData,
+        DnsResourceRecord, Ftp, Http, Icmp, Kerberos, Ldap, MalformedDns, Mqtt, Nfs, Ntlm, Radius,
+        Rdp, Smb, Smtp, Ssh, Tls,
     },
     sysmon::{
         DnsEvent, FileCreate, FileCreateStreamHash, FileCreationTimeChanged, FileDelete,
@@ -20,7 +20,7 @@ use super::TryFromGigantoRecord;
 
 #[test]
 fn giganto_conn() {
-    let data = "1669735962.571151000	localhost	fe80::2267:7cff:fef0:cb09	133	ff02::2	134	1	sf	1970-01-01T00:00:00.000000000+00:00	0	-	0	0	1	0	21515	27889";
+    let data = "1669735962.571151000	localhost	fe80::2267:7cff:fef0:cb09	133	ff02::2	134	1	sf	1970-01-01T00:00:00.000000000+00:00	0	-	0	0	1	0	21515	27889	false	0	0	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -32,7 +32,8 @@ fn giganto_conn_rfc3339_start_time() {
     const RFC3339_START_TIME: &str = "2026-06-12T05:06:10.522174019+00:00";
     let data = format!(
         "1669735962.571151000\tlocalhost\tfe80::2267:7cff:fef0:cb09\t133\t\
-         ff02::2\t134\t1\tsf\t{RFC3339_START_TIME}\t0\t-\t0\t0\t1\t0\t21515\t27889"
+         ff02::2\t134\t1\tsf\t{RFC3339_START_TIME}\t0\t-\t0\t0\t1\t0\t21515\t27889\t\
+         false\t0\t0\t-\t-\t-"
     );
     let rec = stringrecord(&data);
 
@@ -47,7 +48,7 @@ const HTTP_LINE_TO_STATE: &str = "1669773412.241856000	localhost	129.204.40.54	4
 
 #[test]
 fn giganto_http() {
-    let data = format!("{HTTP_LINE_TO_STATE}\t-\t-\t-\t-\t-\t-");
+    let data = format!("{HTTP_LINE_TO_STATE}\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-");
 
     let rec = stringrecord(&data);
 
@@ -64,7 +65,8 @@ fn giganto_http() {
 fn giganto_http_request_header_columns() {
     let data = format!(
         "{HTTP_LINE_TO_STATE}\tHost,User-Agent,Accept,accept,Cookie,Cookie\t\
-         text/html,*/*;q=0.8\tkeep-alive\tgzip, deflate\ten-US,en;q=0.9\tno-cache"
+         text/html,*/*;q=0.8\tkeep-alive\tgzip, deflate\ten-US,en;q=0.9\tno-cache\t\
+         -\t-\t-\t-"
     );
 
     let rec = stringrecord(&data);
@@ -84,13 +86,17 @@ fn giganto_http_request_header_columns() {
 
 #[test]
 fn giganto_http_without_request_header_columns_is_refused() {
-    const COLUMNS: [&str; 6] = [
+    const COLUMNS: [&str; 10] = [
         "request_header_names",
         "accept",
         "connection",
         "accept_encoding",
         "accept_language",
         "pragma",
+        "file_sha256",
+        "input_port",
+        "channel_vlan",
+        "vlan",
     ];
     for (present, missing) in COLUMNS.iter().enumerate() {
         let mut line = HTTP_LINE_TO_STATE.to_string();
@@ -104,7 +110,7 @@ fn giganto_http_without_request_header_columns_is_refused() {
 
 #[test]
 fn giganto_rdp() {
-    let data = "1669775611.098308000	localhost	112.160.137.136	61572	103.153.182.151	3389	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	hello";
+    let data = "1669775611.098308000	localhost	112.160.137.136	61572	103.153.182.151	3389	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	hello	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -113,7 +119,7 @@ fn giganto_rdp() {
 
 #[test]
 fn giganto_smtp() {
-    let data = "1669136154.131718000	localhost	220.73.219.213	51280	67.195.204.72	25	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	hanjinyea@monami.com	-	-	-	-	-	-";
+    let data = "1669136154.131718000	localhost	220.73.219.213	51280	67.195.204.72	25	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	hanjinyea@monami.com	-	-	-	-	-	-	-	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -129,10 +135,10 @@ fn giganto_dns() {
     let data = format!(
         "{DNS_LINE_TO_RA_FLAG}\ttrue\tfalse\t\
          [{{\"name\":\"example.com\",\"rtype\":1,\"class\":1,\"ttl\":3600,\"data\":{{\"Address\":\"192.0.2.1\"}}}}]\t\
-         -\t-\t-"
+         -\t-\t-\t-\t-\t-"
     );
     let rec = stringrecord(&data);
-    assert_eq!(rec.len(), 29);
+    assert_eq!(rec.len(), 32);
 
     let (dns, _) = Dns::try_from_giganto_record(&rec).unwrap();
     assert_eq!(dns.query, "discoplexa4.pl");
@@ -283,6 +289,11 @@ fn dns_with_sections() -> Dns {
                 data: vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08],
             }],
         }),
+        origin: CaptureOrigin {
+            input_port: "0000:3b:00.0".to_string(),
+            channel_vlan: Some(100),
+            vlan: Some(4094),
+        },
     }
 }
 
@@ -296,7 +307,7 @@ fn giganto_dns_record_sections() {
     let expected = dns_with_sections();
     let line = dns_export_line(&expected);
     let rec = stringrecord(&line);
-    assert_eq!(rec.len(), 29);
+    assert_eq!(rec.len(), 32);
 
     let (dns, time) = Dns::try_from_giganto_record(&rec).unwrap();
     assert_eq!(time, 1_664_549_996_073_650_000);
@@ -308,9 +319,9 @@ fn giganto_dns_escaped_json_values() {
     // TXT bytes `a,"b"<TAB><LF>`, and a `Text` value and an owner name with
     // a comma, a double quote and a tab, which JSON escapes.
     let answers = r#"[{"name":"o,\"w\"\tner","rtype":16,"class":1,"ttl":60,"data":{"Txt":[[97,44,34,98,34,9,10]]}},{"name":"o,\"w\"\tner","rtype":0,"class":1,"ttl":0,"data":{"Text":"t,\"x\"\tt"}}]"#;
-    let line = format!("{DNS_LINE_TO_RA_FLAG}\tfalse\tfalse\t{answers}\t-\t-\t-");
+    let line = format!("{DNS_LINE_TO_RA_FLAG}\tfalse\tfalse\t{answers}\t-\t-\t-\t-\t-\t-");
     let rec = stringrecord(&line);
-    assert_eq!(rec.len(), 29);
+    assert_eq!(rec.len(), 32);
 
     let (dns, _) = Dns::try_from_giganto_record(&rec).unwrap();
     assert_eq!(
@@ -334,7 +345,7 @@ fn giganto_dns_escaped_json_values() {
 
 #[test]
 fn giganto_dns_dash_columns() {
-    let line = format!("{DNS_LINE_TO_RA_FLAG}\tfalse\ttrue\t-\t-\t-\t-");
+    let line = format!("{DNS_LINE_TO_RA_FLAG}\tfalse\ttrue\t-\t-\t-\t-\t-\t-\t-");
     let (dns, _) = Dns::try_from_giganto_record(&stringrecord(&line)).unwrap();
     assert!(!dns.ad_flag);
     assert!(dns.cd_flag);
@@ -357,7 +368,7 @@ fn giganto_dns_malformed_columns_are_refused() {
         format!("[{valid_record}]"),
         valid_edns.to_string(),
     ];
-    let line = format!("{DNS_LINE_TO_RA_FLAG}\t{}", valid.join("\t"));
+    let line = format!("{DNS_LINE_TO_RA_FLAG}\t{}\t-\t-\t-", valid.join("\t"));
     assert!(Dns::try_from_giganto_record(&stringrecord(&line)).is_ok());
 
     let malformed: [(usize, &str); 16] = [
@@ -393,9 +404,9 @@ fn giganto_dns_malformed_columns_are_refused() {
     for (position, value) in malformed {
         let mut columns = valid.clone();
         columns[position] = value.to_string();
-        let line = format!("{DNS_LINE_TO_RA_FLAG}\t{}", columns.join("\t"));
+        let line = format!("{DNS_LINE_TO_RA_FLAG}\t{}\t-\t-\t-", columns.join("\t"));
         let rec = stringrecord(&line);
-        assert_eq!(rec.len(), 29);
+        assert_eq!(rec.len(), 32);
         assert!(
             Dns::try_from_giganto_record(&rec).is_err(),
             "column {position} {value:?} was accepted"
@@ -405,13 +416,16 @@ fn giganto_dns_malformed_columns_are_refused() {
 
 #[test]
 fn giganto_dns_without_section_columns_is_refused() {
-    const COLUMNS: [&str; 6] = [
+    const COLUMNS: [&str; 9] = [
         "ad_flag",
         "cd_flag",
         "answers",
         "authorities",
         "additionals",
         "edns",
+        "input_port",
+        "channel_vlan",
+        "vlan",
     ];
     for (present, missing) in COLUMNS.iter().enumerate() {
         let mut line = DNS_LINE_TO_RA_FLAG.to_string();
@@ -433,7 +447,7 @@ fn giganto_dns_without_section_columns_is_refused() {
 
 #[test]
 fn giganto_malformed_dns() {
-    let data = "1761194588.611804000	localhost	127.0.0.1	46378	31.3.245.133	80	17	2025-10-23T04:43:08.611826000+00:00	1	1	2	100	200	1	42	1	1	0	0	1	1	16	32	[[65, 78, 61, 6d, 70, 6c, 65, 2e, 63, 6f, 6d]]	[[c0, c]]";
+    let data = "1761194588.611804000	localhost	127.0.0.1	46378	31.3.245.133	80	17	2025-10-23T04:43:08.611826000+00:00	1	1	2	100	200	1	42	1	1	0	0	1	1	16	32	[[65, 78, 61, 6d, 70, 6c, 65, 2e, 63, 6f, 6d]]	[[c0, c]]	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -442,7 +456,7 @@ fn giganto_malformed_dns() {
 
 #[test]
 fn giganto_ntlm() {
-    let data = "1614130258.669753000	localhost	10.200.90.100	59271	192.168.0.111	445	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	-	it	-	-	-";
+    let data = "1614130258.669753000	localhost	10.200.90.100	59271	192.168.0.111	445	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	-	it	-	-	-	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -451,7 +465,7 @@ fn giganto_ntlm() {
 
 #[test]
 fn giganto_kerberos() {
-    let data = "1562093132.125665000	localhost	89.248.167.131	24067	210.117.142.55	88	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	1970-01-01T00:00:00.000000000+00:00	1970-01-01T00:00:00.000000000+00:00	1	client_realm	1	cname1,cname2	realm	1	sname1,sname2";
+    let data = "1562093132.125665000	localhost	89.248.167.131	24067	210.117.142.55	88	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	1970-01-01T00:00:00.000000000+00:00	1970-01-01T00:00:00.000000000+00:00	1	client_realm	1	cname1,cname2	realm	1	sname1,sname2	0	0	-	-	-	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -466,7 +480,8 @@ fn giganto_kerberos_rfc3339_datetimes() {
     let data = format!(
         "1562093132.125665000\tlocalhost\t89.248.167.131\t24067\t210.117.142.55\t\
          88\t0\t{RFC3339_START_TIME}\t0\t1\t0\t21515\t27889\t{RFC3339_CLIENT_TIME}\t\
-         {RFC3339_SERVER_TIME}\t1\tclient_realm\t1\tcname1,cname2\trealm\t1\tsname1,sname2"
+         {RFC3339_SERVER_TIME}\t1\tclient_realm\t1\tcname1,cname2\trealm\t1\tsname1,sname2\t\
+         0\t0\t-\t-\t-\t-\t-\t-"
     );
     let rec = stringrecord(&data);
 
@@ -477,9 +492,9 @@ fn giganto_kerberos_rfc3339_datetimes() {
     assert_eq!(kerberos.server_time, 1_781_240_772_000_000_000);
 }
 
-/// A Kerberos export line as written before the identification columns
-/// were appended: 22 columns, ending at `sname`.
-const KERBEROS_LEGACY_LINE: &str = "1562093132.125665000\tlocalhost\t89.248.167.131\t24067\t\
+/// A Kerberos export line up to and including `sname`: the 22 columns that
+/// precede the identification columns.
+const KERBEROS_LINE_TO_SNAME: &str = "1562093132.125665000\tlocalhost\t89.248.167.131\t24067\t\
     210.117.142.55\t88\t0\t1970-01-01T00:00:00.000000000+00:00\t0\t1\t0\t21515\t27889\t\
     1970-01-01T00:00:00.000000000+00:00\t1970-01-01T00:00:00.000000000+00:00\t1\t\
     client_realm\t1\tcname1,cname2\trealm\t1\tsname1,sname2";
@@ -492,11 +507,17 @@ fn kerberos_from_line(line: &str) -> Kerberos {
 
 #[test]
 fn giganto_kerberos_identification_columns() {
-    let legacy = kerberos_from_line(KERBEROS_LEGACY_LINE);
-    assert_eq!(stringrecord(KERBEROS_LEGACY_LINE).len(), 22);
+    let unknown = kerberos_from_line(&format!("{KERBEROS_LINE_TO_SNAME}\t0\t0\t-\t-\t-\t-\t-\t-"));
+    assert_eq!(unknown.msg_type, 0);
+    assert_eq!(unknown.preauth, 0);
+    assert_eq!(unknown.req_etypes, [] as [i32; 0]);
+    assert_eq!(unknown.enc_part_etype, None);
+    assert_eq!(unknown.ticket_etype, None);
+    assert_eq!(unknown.sname, vec!["sname1", "sname2"]);
+    assert_eq!(unknown.resp_l2_bytes, 27889);
 
-    let filled = format!("{KERBEROS_LEGACY_LINE}\t11\t2\t18,-128,23\t-135\t18");
-    assert_eq!(stringrecord(&filled).len(), 27);
+    let filled = format!("{KERBEROS_LINE_TO_SNAME}\t11\t2\t18,-128,23\t-135\t18\t-\t-\t-");
+    assert_eq!(stringrecord(&filled).len(), 30);
     assert_eq!(
         kerberos_from_line(&filled),
         Kerberos {
@@ -505,11 +526,11 @@ fn giganto_kerberos_identification_columns() {
             req_etypes: vec![18, -128, 23],
             enc_part_etype: Some(-135),
             ticket_etype: Some(18),
-            ..legacy.clone()
+            ..unknown.clone()
         }
     );
 
-    let dashes = format!("{KERBEROS_LEGACY_LINE}\t12\t0\t-\t-\t-");
+    let dashes = format!("{KERBEROS_LINE_TO_SNAME}\t12\t0\t-\t-\t-\t-\t-\t-");
     assert_eq!(
         kerberos_from_line(&dashes),
         Kerberos {
@@ -517,11 +538,11 @@ fn giganto_kerberos_identification_columns() {
             req_etypes: Vec::new(),
             enc_part_etype: None,
             ticket_etype: None,
-            ..legacy.clone()
+            ..unknown.clone()
         }
     );
 
-    let single_negative = format!("{KERBEROS_LEGACY_LINE}\t10\t1\t-1\t-\t-2147483648");
+    let single_negative = format!("{KERBEROS_LINE_TO_SNAME}\t10\t1\t-1\t-\t-2147483648\t-\t-\t-");
     let kerberos = kerberos_from_line(&single_negative);
     assert_eq!(kerberos.req_etypes, vec![-1]);
     assert_eq!(kerberos.enc_part_etype, None);
@@ -529,30 +550,25 @@ fn giganto_kerberos_identification_columns() {
 }
 
 #[test]
-fn giganto_kerberos_without_identification_columns() {
-    let kerberos = kerberos_from_line(KERBEROS_LEGACY_LINE);
-    assert_eq!(kerberos.msg_type, 0);
-    assert_eq!(kerberos.preauth, 0);
-    assert_eq!(kerberos.req_etypes, [] as [i32; 0]);
-    assert_eq!(kerberos.enc_part_etype, None);
-    assert_eq!(kerberos.ticket_etype, None);
-    assert_eq!(kerberos.sname, vec!["sname1", "sname2"]);
-    assert_eq!(kerberos.resp_l2_bytes, 27889);
-}
-
-#[test]
-fn giganto_kerberos_partial_identification_columns() {
-    let new_columns = ["10", "2", "18,17", "18", "18"];
-    for count in 1..new_columns.len() {
-        let line = format!(
-            "{KERBEROS_LEGACY_LINE}\t{}",
-            new_columns.get(..count).unwrap().join("\t")
-        );
-        assert!(
-            Kerberos::try_from_giganto_record(&stringrecord(&line)).is_err(),
-            "{count} of the identification columns were accepted"
-        );
+fn giganto_kerberos_without_identification_columns_is_refused() {
+    const COLUMNS: [(&str, &str); 8] = [
+        ("msg_type", "10"),
+        ("preauth", "2"),
+        ("req_etypes", "18,17"),
+        ("enc_part_etype", "18"),
+        ("ticket_etype", "18"),
+        ("input_port", "-"),
+        ("channel_vlan", "-"),
+        ("vlan", "-"),
+    ];
+    let mut line = KERBEROS_LINE_TO_SNAME.to_string();
+    for (missing, value) in COLUMNS {
+        let err = Kerberos::try_from_giganto_record(&stringrecord(&line)).unwrap_err();
+        assert_eq!(err.to_string(), format!("missing {missing}"));
+        line.push('\t');
+        line.push_str(value);
     }
+    assert!(Kerberos::try_from_giganto_record(&stringrecord(&line)).is_ok());
 }
 
 #[test]
@@ -572,7 +588,7 @@ fn giganto_kerberos_malformed_identification_columns() {
         "10\t2\t18\t18\tx",
         "10\t2\t18\t18\t18,17",
     ] {
-        let line = format!("{KERBEROS_LEGACY_LINE}\t{columns}");
+        let line = format!("{KERBEROS_LINE_TO_SNAME}\t{columns}\t-\t-\t-");
         assert!(
             Kerberos::try_from_giganto_record(&stringrecord(&line)).is_err(),
             "malformed identification columns {columns:?} were accepted"
@@ -582,22 +598,22 @@ fn giganto_kerberos_malformed_identification_columns() {
 
 #[test]
 fn giganto_kerberos_identification_values_outside_known_meanings() {
-    let line = format!("{KERBEROS_LEGACY_LINE}\t14\t7\t-\t-\t-");
+    let line = format!("{KERBEROS_LINE_TO_SNAME}\t14\t7\t-\t-\t-\t-\t-\t-");
     let kerberos = kerberos_from_line(&line);
     assert_eq!(kerberos.msg_type, 14);
     assert_eq!(kerberos.preauth, 7);
 }
 
 #[test]
-fn giganto_kerberos_ignores_columns_after_identification() {
-    let line = format!("{KERBEROS_LEGACY_LINE}\t13\t0\t-\t17\t23");
+fn giganto_kerberos_ignores_columns_after_vlan() {
+    let line = format!("{KERBEROS_LINE_TO_SNAME}\t13\t0\t-\t17\t23\t-\t-\t-");
     let extra = format!("{line}\textra");
     assert_eq!(kerberos_from_line(&extra), kerberos_from_line(&line));
 }
 
 #[test]
 fn giganto_ssh() {
-    let data = "1562093121.802019000	localhost	114.249.237.38	41260	203.254.132.18	22	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	SSH-2.0-Go	SSH-1.99-Cisco-1.25	aes128-cbc	hmac-sha1	none	diffie-hellman-group1-sha1	ssh-rsa	-	-	-	-	-	-";
+    let data = "1562093121.802019000	localhost	114.249.237.38	41260	203.254.132.18	22	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	SSH-2.0-Go	SSH-1.99-Cisco-1.25	aes128-cbc	hmac-sha1	none	diffie-hellman-group1-sha1	ssh-rsa	-	-	-	-	-	-	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -606,7 +622,7 @@ fn giganto_ssh() {
 
 #[test]
 fn giganto_dce_rpc() {
-    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	2021-02-24T01:32:53.991064000+00:00	0	1	0	21515	27889	(0,0883AFE11F5DC91191A408002B14A0FA,3,0,045D888AEB1CC9119FE808002B104860,2,0,0,0),(1,1234567890ABCDEF1234567890ABCDEF,1,2,FEDCBA0987654321FEDCBA0987654321,3,4,5,6)	0:0,1:7";
+    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	2021-02-24T01:32:53.991064000+00:00	0	1	0	21515	27889	(0,0883AFE11F5DC91191A408002B14A0FA,3,0,045D888AEB1CC9119FE808002B104860,2,0,0,0),(1,1234567890ABCDEF1234567890ABCDEF,1,2,FEDCBA0987654321FEDCBA0987654321,3,4,5,6)	0:0,1:7	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -615,7 +631,7 @@ fn giganto_dce_rpc() {
 
 #[test]
 fn giganto_ftp() {
-    let data = r"1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	2021-02-24T01:32:53.991064000+00:00	0	1	0	21515	27889	anonymous	ftp@example.com	(EPSV,229,Entering Extended Passive Mode,true,192.168.4.76,196.216.2.24,31746,ftp://192.168.0.7/pub/stats/afrinic/delegated-afrinic-extended-latest.md5,74,226)";
+    let data = r"1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	2021-02-24T01:32:53.991064000+00:00	0	1	0	21515	27889	anonymous	ftp@example.com	(EPSV,229,Entering Extended Passive Mode,true,192.168.4.76,196.216.2.24,31746,ftp://192.168.0.7/pub/stats/afrinic/delegated-afrinic-extended-latest.md5,74,226,2021-02-24T01:32:53.991064000+00:00,-,-)	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -624,16 +640,17 @@ fn giganto_ftp() {
 
 #[test]
 fn giganto_ftp_reply_230() {
-    let data = r"1614130373.991064000	localhost	192.168.0.111	21	192.168.0.7	49670	6	2021-02-24T01:32:53.991064000+00:00	0	1	0	21515	27889	csanders	echo	(USER,230,User logged in, proceed,false,192.168.0.111,192.168.0.7,20,ftp://192.168.0.7/,0,1614130373991064000)";
+    let data = r"1614130373.991064000	localhost	192.168.0.111	21	192.168.0.7	49670	6	2021-02-24T01:32:53.991064000+00:00	0	1	0	21515	27889	csanders	echo	(USER,230,User logged in%2C proceed,false,192.168.0.111,192.168.0.7,20,ftp://192.168.0.7/,0,1614130373991064000,2021-02-24T01:32:53.991064000+00:00,-,-)	-	-	-";
 
     let rec = stringrecord(data);
 
-    assert!(Ftp::try_from_giganto_record(&rec).is_ok());
+    let (ftp, _) = Ftp::try_from_giganto_record(&rec).unwrap();
+    assert_eq!(ftp.commands[0].reply_msg, "User logged in, proceed");
 }
 
 #[test]
 fn giganto_mqtt() {
-    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	mqtt	3	my_client_id	10	topic1,topic2	10,10,10";
+    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	mqtt	3	my_client_id	10	topic1,topic2	10,10,10	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -642,7 +659,7 @@ fn giganto_mqtt() {
 
 #[test]
 fn giganto_ldap() {
-    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	2	3	opcode	result	diagnostic_mgs	object	argument";
+    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	2	3	opcode	result	diagnostic_mgs	object	argument	-	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -651,7 +668,7 @@ fn giganto_ldap() {
 
 #[test]
 fn giganto_tls() {
-    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	server_name	alpn_protocol	ja3	version	771,769,770	0,1,2	10	0,1	ja3s	serial	sub_country	sub_org_name	sub_comm_name	2023-11-14T22:13:20.000000000+00:00	2027-01-15T08:00:00.000000000+00:00	sub_alt_name	issuer_country	issuer_org_name	issuer_org_unit_name	issuer_common_name	10";
+    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	server_name	alpn_protocol	ja3	version	771,769,770	0,1,2	10	0,1	ja3s	serial	sub_country	sub_org_name	sub_comm_name	2023-11-14T22:13:20.000000000+00:00	2027-01-15T08:00:00.000000000+00:00	sub_alt_name	issuer_country	issuer_org_name	issuer_org_unit_name	issuer_common_name	10	-	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -669,7 +686,8 @@ fn giganto_tls_rfc3339_datetimes() {
          alpn_protocol\tja3\tversion\t771,769,770\t0,1,2\t10\t0,1\tja3s\tserial\t\
          sub_country\tsub_org_name\tsub_comm_name\t{RFC3339_NOT_BEFORE}\t\
          {RFC3339_NOT_AFTER}\tsub_alt_name\tissuer_country\tissuer_org_name\t\
-         issuer_org_unit_name\tissuer_common_name\t10"
+         issuer_org_unit_name\tissuer_common_name\t10\t\
+         -\t-\t-\t-"
     );
     let rec = stringrecord(&data);
 
@@ -682,7 +700,7 @@ fn giganto_tls_rfc3339_datetimes() {
 
 #[test]
 fn giganto_smb() {
-    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	0	path	service	file_name	10	20	30	10000000	20000000	10000000	20000000";
+    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	0	path	service	file_name	10	20	0000000000000000000000000000001e	10000000	20000000	10000000	20000000	785	0	1	2	-	-	0	0	1	0	0	-	false	false	false	0	00000000000000000000000000000000	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -691,7 +709,7 @@ fn giganto_smb() {
 
 #[test]
 fn giganto_nfs() {
-    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	-	-";
+    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	-	-	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -700,7 +718,7 @@ fn giganto_nfs() {
 
 #[test]
 fn giganto_bootp() {
-    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	0	1	2	3	192.168.4.1	192.168.4.2	192.168.4.3	192.168.4.4	0,1,2	sname	file";
+    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	0	1	2	3	192.168.4.1	192.168.4.2	192.168.4.3	192.168.4.4	0,1,2	sname	file	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -709,7 +727,7 @@ fn giganto_bootp() {
 
 #[test]
 fn giganto_dhcp() {
-    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	0	192.168.4.1	192.168.4.2	192.168.4.3	192.168.4.4	192.168.4.5	192.168.4.11,192.168.4.22	192.168.4.33,192.168.4.44	192.168.4.6	1	192.168.4.7	0,1,2	message	1	1	0,1,2	1	0,1,2	53:05,51:00015180	0	-	-	0	0	0	0	-	-	-";
+    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	0	192.168.4.1	192.168.4.2	192.168.4.3	192.168.4.4	192.168.4.5	192.168.4.11,192.168.4.22	192.168.4.33,192.168.4.44	192.168.4.6	1	192.168.4.7	0,1,2	message	1	1	0,1,2	1	0,1,2	53:05,51:00015180	0	-	-	0	0	0	0	-	-	-	-	-	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -720,7 +738,7 @@ fn giganto_dhcp() {
     );
 
     // Empty options
-    let data_empty = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	0	192.168.4.1	192.168.4.2	192.168.4.3	192.168.4.4	192.168.4.5	192.168.4.11,192.168.4.22	192.168.4.33,192.168.4.44	192.168.4.6	1	192.168.4.7	0,1,2	message	1	1	0,1,2	1	0,1,2	-	0	-	-	0	0	0	0	-	-	-";
+    let data_empty = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	0	192.168.4.1	192.168.4.2	192.168.4.3	192.168.4.4	192.168.4.5	192.168.4.11,192.168.4.22	192.168.4.33,192.168.4.44	192.168.4.6	1	192.168.4.7	0,1,2	message	1	1	0,1,2	1	0,1,2	-	0	-	-	0	0	0	0	-	-	-	-	-	-	-	-";
     let rec_empty = stringrecord(data_empty);
     let (dhcp_empty, _) = Dhcp::try_from_giganto_record(&rec_empty).unwrap();
     assert_eq!(dhcp_empty.options, [] as [(u8, std::vec::Vec<u8>); 0]);
@@ -730,7 +748,7 @@ fn giganto_dhcp() {
 fn giganto_dhcp_invalid_options() {
     let base = "1614130373.991064000\tlocalhost\t192.168.0.111\t58459\t192.168.0.7\t49670\t6\t1970-01-01T00:00:00.000000000+00:00\t0\t1\t0\t21515\t27889\t0\t192.168.4.1\t192.168.4.2\t192.168.4.3\t192.168.4.4\t192.168.4.5\t192.168.4.11,192.168.4.22\t192.168.4.33,192.168.4.44\t192.168.4.6\t1\t192.168.4.7\t0,1,2\tmessage\t1\t1\t0,1,2\t1\t0,1,2\t";
     // The columns after `options`, so that only the options can fail.
-    let rest = "\t0\t-\t-\t0\t0\t0\t0\t-\t-\t-";
+    let rest = "\t0\t-\t-\t0\t0\t0\t0\t-\t-\t-\t-\t-\t-\t-\t-";
     assert!(Dhcp::try_from_giganto_record(&stringrecord(&format!("{base}-{rest}"))).is_ok());
 
     // Missing colon separator
@@ -760,7 +778,7 @@ const DHCP_LINE_TO_OPTIONS: &str = "1614130373.991064000\tlocalhost\t192.168.0.1
 
 /// The DHCP columns after `options`, each with a value that is not the
 /// field's unknown value.
-const DHCP_APPENDED_COLUMNS: [(&str, &str); 10] = [
+const DHCP_APPENDED_COLUMNS: [(&str, &str); 15] = [
     ("xid", "3735928559"),
     ("chaddr", "0,26,43,60,77,255"),
     ("src_mac", "00:aa:BB:cc:Dd:ef"),
@@ -771,6 +789,11 @@ const DHCP_APPENDED_COLUMNS: [(&str, &str); 10] = [
     ("sname", "boot server"),
     ("file", "pxelinux.0"),
     ("ip_ttl", "64"),
+    ("option_codes", "53,55,53"),
+    ("max_msg_size", "1500"),
+    ("input_port", "0000:3b:00.0"),
+    ("channel_vlan", "100"),
+    ("vlan", "200"),
 ];
 
 fn dhcp_line(appended: &[&str]) -> String {
@@ -795,7 +818,7 @@ fn dhcp_from_line(line: &str) -> Dhcp {
 #[test]
 fn giganto_dhcp_appended_columns() {
     let line = dhcp_full_line();
-    assert_eq!(stringrecord(&line).len(), 42);
+    assert_eq!(stringrecord(&line).len(), 47);
 
     let dhcp = dhcp_from_line(&line);
     assert_eq!(dhcp.message, "message");
@@ -817,7 +840,9 @@ fn giganto_dhcp_appended_columns() {
 
 #[test]
 fn giganto_dhcp_unknown_appended_values() {
-    let line = dhcp_line(&["0", "-", "-", "0", "0", "0", "0", "-", "-", "-"]);
+    let line = dhcp_line(&[
+        "0", "-", "-", "0", "0", "0", "0", "-", "-", "-", "-", "-", "-", "-", "-",
+    ]);
     let dhcp = dhcp_from_line(&line);
     assert_eq!(dhcp.xid, 0);
     assert_eq!(dhcp.chaddr, [] as [u8; 0]);
@@ -896,13 +921,21 @@ const RADIUS_LINE_TO_MESSAGE: &str = "1756197618.963374000	localhost	127.0.0.1	5
 
 /// The RADIUS columns after `message`, each with a value that is not the
 /// field's unknown value.
-const RADIUS_APPENDED_COLUMNS: [(&str, &str); 6] = [
+const RADIUS_APPENDED_COLUMNS: [(&str, &str); 14] = [
     ("acct_status_type", "3"),
     ("framed_ip", "10.0.0.5"),
     ("calling_station_id", "48,48,45,49,49"),
     ("called_station_id", "65,80,45,49"),
     ("nas_port_id", "0,255"),
     ("acct_session_id", "83,49"),
+    ("acct_session_time", "3600"),
+    ("acct_terminate_cause", "1"),
+    ("framed_ipv6_addrs", "2001:db8::1"),
+    ("framed_ipv6_prefixes", "2001:db8::/64"),
+    ("framed_interface_id", "0000000000000001"),
+    ("input_port", "0000:3b:00.0"),
+    ("channel_vlan", "100"),
+    ("vlan", "200"),
 ];
 
 fn radius_line(appended: &[&str]) -> String {
@@ -918,7 +951,7 @@ fn radius_line(appended: &[&str]) -> String {
 fn giganto_radius() {
     let line = radius_line(&RADIUS_APPENDED_COLUMNS.map(|(_, value)| value));
     let rec = stringrecord(&line);
-    assert_eq!(rec.len(), 33);
+    assert_eq!(rec.len(), 41);
 
     let (radius, _) = Radius::try_from_giganto_record(&rec).unwrap();
     assert_eq!(radius.user_name, b"steve");
@@ -934,7 +967,9 @@ fn giganto_radius() {
 
 #[test]
 fn giganto_radius_unknown_appended_values() {
-    let line = radius_line(&["0", "::", "-", "-", "-", "-"]);
+    let line = radius_line(&[
+        "0", "::", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-",
+    ]);
     let (radius, _) = Radius::try_from_giganto_record(&stringrecord(&line)).unwrap();
     assert_eq!(radius.acct_status_type, 0);
     assert_eq!(radius.framed_ip, "::".parse::<IpAddr>().unwrap());
@@ -980,14 +1015,14 @@ fn giganto_radius_malformed_appended_columns() {
 
 #[test]
 fn giganto_icmp() {
-    let data = "1756197618.963374000	localhost	192.168.1.1	192.168.1.2	1	2001-09-09T01:46:40.000000000+00:00	0	1	1	100	100	8	0	1234	1	56	[8, 0, ff, ff]";
+    let data = "1756197618.963374000	localhost	192.168.1.1	192.168.1.2	1	2001-09-09T01:46:40.000000000+00:00	0	1	1	100	100	8	0	1234	1	56	[8, 0, ff, ff]	-	-	-";
 
     let rec = stringrecord(data);
 
     assert!(Icmp::try_from_giganto_record(&rec).is_ok());
 }
 
-fn stringrecord(data: &str) -> StringRecord {
+pub(super) fn stringrecord(data: &str) -> StringRecord {
     let rdr = ReaderBuilder::new()
         .delimiter(b'\t')
         .has_headers(false)
