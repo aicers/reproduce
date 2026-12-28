@@ -947,8 +947,8 @@ dependencies = [
 
 [[package]]
 name = "giganto-client"
-version = "0.39.0"
-source = "git+https://github.com/aicers/giganto-client.git?tag=0.39.0#5b60e3e108d38f5d4f3de02c7a7a98c4a23493ef"
+version = "0.44.0"
+source = "git+https://github.com/aicers/giganto-client.git?tag=0.44.0#93038c10acd8654f5b6d75b583e7bfc07a685f48"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

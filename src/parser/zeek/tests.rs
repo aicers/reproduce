@@ -3,8 +3,8 @@ use std::net::IpAddr;
 use csv::ReaderBuilder;
 use csv::StringRecord;
 use giganto_client::ingest::network::{
-    CaptureOrigin, Conn, DceRpc, Dns, DnsRecordData, DnsResourceRecord, Ftp, Http, Kerberos, Ldap,
-    Ntlm, Rdp, Smtp, Ssh, Tls,
+    CaptureOrigin, Conn, DceRpc, Dns, DnsRecordData, DnsResourceRecord, Ftp, FtpLogin, Http,
+    Kerberos, Ldap, Ntlm, Rdp, Smtp, Ssh, Tls,
 };
 
 use super::TryFromZeekRecord;
@@ -39,6 +39,7 @@ fn zeek_http() {
     assert_eq!(http.accept_language, "");
     assert_eq!(http.pragma, "");
     assert_eq!(http.file_sha256.len(), http.filenames.len());
+    assert_eq!(http.omitted_files, 0);
     assert_eq!(http.origin, CaptureOrigin::default());
 }
 
@@ -327,6 +328,12 @@ fn zeek_dce_rpc() {
     let rec = stringrecord(data);
 
     let (dce_rpc, _) = DceRpc::try_from_zeek_record(&rec).unwrap();
+    assert_eq!(dce_rpc.omitted_contexts, 0);
+    assert_eq!(dce_rpc.omitted_requests, 0);
+    assert_eq!(dce_rpc.pipe, String::new());
+    assert_eq!(dce_rpc.session_id, 0);
+    assert_eq!(dce_rpc.fid, [0; 16]);
+    assert_eq!(dce_rpc.server_guid, [0; 16]);
     assert_eq!(dce_rpc.origin, CaptureOrigin::default());
 }
 
@@ -342,6 +349,9 @@ fn zeek_ftp() {
     assert_eq!(ftp.commands[0].time, 0);
     assert_eq!(ftp.commands[0].file_sha256, "");
     assert_eq!(ftp.commands[0].user, "");
+    assert_eq!(ftp.part, 1);
+    assert_eq!(ftp.logins, [] as [FtpLogin; 0]);
+    assert_eq!(ftp.omitted_logins, 0);
     assert_eq!(ftp.origin, CaptureOrigin::default());
 }
 
@@ -354,6 +364,7 @@ fn zeek_ldap() {
 
     let (ldap, _) = Ldap::try_from_zeek_record(&rec).unwrap();
     assert_eq!(ldap.times, [] as [i64; 0]);
+    assert_eq!(ldap.omitted_operations, 0);
     assert_eq!(ldap.origin, CaptureOrigin::default());
 }
 
