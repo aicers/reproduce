@@ -2,13 +2,18 @@
 
 use std::fmt::{Debug, Display};
 
+use giganto_client::RawEventKind;
 use giganto_client::ingest::network::{
     Bootp, CaptureOrigin, Conn, DceRpc, DceRpcContext, Dhcp, Dns, DnsRecordData, DnsResourceRecord,
     Ftp, FtpCommand, FtpLogin, Http, Icmp, Kerberos, Ldap, MalformedDns, Mqtt, Nfs, Ntlm, Radius,
     Rdp, Smb, Smtp, Ssh, Tls,
 };
+use serde::{Serialize, de::DeserializeOwned};
+use tempfile::tempdir;
+use tokio::sync::watch;
 
 use super::{GigantoImportResult, TryFromGigantoRecord, tests::stringrecord};
+use crate::collector::{Collector, giganto_import::GigantoImportCollector};
 
 /// The time of every record, and how an export writes it.
 const RECORD_TIME: i64 = 1_664_549_996_073_650_000;
@@ -189,6 +194,57 @@ fn assert_malformed<T: TryFromGigantoRecord + Debug>(
             "{name} {value:?}: {reason}"
         );
     }
+}
+
+/// Checks that a valid line after each malformed field still reaches a batch.
+async fn assert_import_continues<T>(
+    record: &T,
+    kind: RawEventKind,
+    malformed: &[(usize, &str, &[&str])],
+) where
+    T: TryFromGigantoRecord
+        + Display
+        + PartialEq
+        + Debug
+        + Serialize
+        + DeserializeOwned
+        + Unpin
+        + Send,
+{
+    let valid = export_line(record);
+    let mut lines = Vec::new();
+    for &(index, name, values) in malformed {
+        for value in values {
+            let invalid = with_column(&valid, index, value);
+            assert!(refusal::<T>(&invalid).starts_with(&format!("invalid {name}")));
+            lines.push(invalid);
+            lines.push(valid.clone());
+        }
+    }
+    let expected = lines.len() / 2;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("export.tsv");
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    let reader = csv::ReaderBuilder::new()
+        .delimiter(b'\t')
+        .has_headers(false)
+        .flexible(true)
+        .from_path(path)
+        .unwrap();
+    let (_tx, shutdown) = watch::channel(false);
+    let mut collector =
+        GigantoImportCollector::<T>::new(reader.into_records(), kind, 0, 0, false, false, shutdown);
+    let mut received = 0;
+    while let Some(batch) = collector.next_batch().await.unwrap() {
+        for (time, bytes) in batch.events {
+            assert_eq!(time, RECORD_TIME);
+            assert_eq!(&bincode::deserialize::<T>(&bytes).unwrap(), record);
+            received += 1;
+        }
+    }
+    assert_eq!(received, expected);
+    let expected = u64::try_from(expected).unwrap();
+    assert_eq!(collector.stats(), (expected, expected));
 }
 
 /// Values that are no `bool`, or no integer of the width, in an export.
@@ -543,8 +599,7 @@ fn ssh() {
     check_kind(29, &[], &filled, &unknown, |r, origin| r.origin = origin);
 }
 
-#[test]
-fn dce_rpc() {
+fn dce_rpc_record() -> DceRpc {
     let context = DceRpcContext {
         id: 1,
         abstract_syntax: u128::MAX,
@@ -556,7 +611,7 @@ fn dce_rpc() {
         acceptance: 7,
         reason: 8,
     };
-    let filled = record!(DceRpc {
+    record!(DceRpc {
         context: vec![context.clone(), context],
         request: strings(&["0:0", "1:7"]),
         omitted_contexts: u64::MAX,
@@ -566,7 +621,12 @@ fn dce_rpc() {
         fid: [0xfe; 16],
         server_guid: [0xab; 16],
         origin: full_origin(),
-    });
+    })
+}
+
+#[test]
+fn dce_rpc() {
+    let filled = dce_rpc_record();
     assert_previous_format_refused(&filled, 15, 6);
     assert_malformed::<DceRpc>(&export_line(&filled), 15, "omitted_contexts", &NOT_U64);
     assert_malformed::<DceRpc>(&export_line(&filled), 16, "omitted_requests", &NOT_U64);
@@ -595,6 +655,103 @@ fn dce_rpc() {
         &unknown,
         |r, origin| r.origin = origin,
     );
+}
+
+#[test]
+fn dce_rpc_pipe_fields_round_trip() {
+    let unknown = DceRpc {
+        pipe: String::new(),
+        session_id: 0,
+        fid: [0; 16],
+        server_guid: [0; 16],
+        ..dce_rpc_record()
+    };
+    let cases = [
+        unknown.clone(),
+        DceRpc {
+            pipe: r"\\server\pipe\한글,(name)".to_string(),
+            ..dce_rpc_record()
+        },
+        DceRpc {
+            session_id: u64::MAX,
+            fid: [u8::MAX; 16],
+            server_guid: [u8::MAX; 16],
+            ..unknown.clone()
+        },
+        DceRpc {
+            pipe: r"\pipe\이름,(test)".to_string(),
+            ..unknown.clone()
+        },
+        DceRpc {
+            session_id: 42,
+            ..unknown.clone()
+        },
+        DceRpc {
+            fid: std::array::from_fn(|i| u8::try_from(i).unwrap()),
+            ..unknown.clone()
+        },
+        DceRpc {
+            server_guid: [0xab; 16],
+            ..unknown
+        },
+    ];
+    for mut record in cases {
+        for origin in [full_origin(), CaptureOrigin::default()] {
+            record.origin = origin;
+            assert_round_trip(&record);
+            // Immediately previous exports already had the omitted counts.
+            assert_previous_format_refused(&record, 17, 4);
+            let line = export_line(&record);
+            for count in 1..24 {
+                assert!(refusal::<DceRpc>(&cut(&line, count)).starts_with("missing "));
+            }
+        }
+    }
+}
+
+#[test]
+fn dce_rpc_malformed_pipe_ids_are_refused() {
+    let line = export_line(&dce_rpc_record());
+    for (index, name) in [(19, "fid"), (20, "server_guid")] {
+        assert_malformed::<DceRpc>(
+            &line,
+            index,
+            name,
+            &[
+                "",
+                "-",
+                "-1",
+                "not a number",
+                "0000000000000000000000000000000",
+                "000000000000000000000000000000000",
+                "0000000000000000000000000000000g",
+                "+0000000000000000000000000000000",
+                "00000000000000000000000000000한",
+            ],
+        );
+    }
+}
+
+#[tokio::test]
+async fn dce_rpc_import_continues_after_malformed_pipe_fields() {
+    assert_import_continues(
+        &dce_rpc_record(),
+        RawEventKind::DceRpc,
+        &[
+            (18, "session_id", &NOT_U64),
+            (
+                19,
+                "fid",
+                &["", "-", "-1", "x", "000000000000000000000000000000000"],
+            ),
+            (
+                20,
+                "server_guid",
+                &["", "-", "-1", "x", "0000000000000000000000000000000g"],
+            ),
+        ],
+    )
+    .await;
 }
 
 fn ftp_command() -> FtpCommand {
@@ -1180,6 +1337,80 @@ fn smb_columns() {
     assert_eq!(imported.domain, "");
     assert_eq!(imported.new_file_name, "");
     assert_eq!(imported.file_name, "-");
+}
+
+#[test]
+fn smb_new_fields_round_trip_with_and_without_origin() {
+    let unknown = Smb {
+        min_write_offset: u64::MAX,
+        set_file_size: u64::MAX,
+        rename_replaces: false,
+        create_options: 0,
+        file_attributes: 0,
+        server_flags: 0,
+        ..smb()
+    };
+    let cases = [
+        smb(),
+        unknown.clone(),
+        Smb {
+            min_write_offset: u64::MAX,
+            set_file_size: u64::MAX,
+            ..smb()
+        },
+        Smb {
+            min_write_offset: 41,
+            ..unknown.clone()
+        },
+        Smb {
+            set_file_size: 42,
+            ..unknown.clone()
+        },
+        Smb {
+            rename_replaces: true,
+            ..unknown.clone()
+        },
+        Smb {
+            create_options: 44,
+            ..unknown.clone()
+        },
+        Smb {
+            file_attributes: 45,
+            ..unknown.clone()
+        },
+        Smb {
+            server_flags: 46,
+            ..unknown
+        },
+    ];
+    for mut record in cases {
+        for origin in [full_origin(), CaptureOrigin::default()] {
+            record.origin = origin;
+            assert_round_trip(&record);
+            assert_previous_format_refused(&record, 41, 6);
+            let line = export_line(&record);
+            for count in 1..50 {
+                assert!(refusal::<Smb>(&cut(&line, count)).starts_with("missing "));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn smb_import_continues_after_malformed_new_fields() {
+    assert_import_continues(
+        &smb(),
+        RawEventKind::Smb,
+        &[
+            (41, "min_write_offset", &NOT_U64),
+            (42, "set_file_size", &NOT_U64),
+            (43, "rename_replaces", &NOT_BOOL),
+            (44, "create_options", &NOT_U32),
+            (45, "file_attributes", &NOT_U32),
+            (46, "server_flags", &NOT_U32),
+        ],
+    )
+    .await;
 }
 
 #[test]
