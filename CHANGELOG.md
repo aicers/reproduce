@@ -4,6 +4,12 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.0](https://github.com/aicers/reproduce/compare/0.32.0...0.33.0) - 2026-12-29
+
+### Added
+
+- [**breaking**] require Giganto 0.46.0 and import its new network record columns ([#1166](https://github.com/aicers/reproduce/pull/1166))
+
 ## [0.32.0](https://github.com/aicers/reproduce/compare/0.31.0...0.32.0) - 2026-12-26
 
 ### Added
