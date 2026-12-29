@@ -2,8 +2,8 @@ use std::net::IpAddr;
 
 use anyhow::Context;
 use giganto_client::ingest::network::{
-    Bootp, CaptureOrigin, Conn, DceRpc, DceRpcContext, Dhcp, Dns, Ftp, FtpCommand, Http, Icmp,
-    Kerberos, Ldap, MalformedDns, Mqtt, Nfs, Ntlm, Radius, Rdp, Smb, Smtp, Ssh, Tls,
+    Bootp, CaptureOrigin, Conn, DceRpc, DceRpcContext, Dhcp, Dns, Ftp, FtpCommand, FtpLogin, Http,
+    Icmp, Kerberos, Ldap, MalformedDns, Mqtt, Nfs, Ntlm, Radius, Rdp, Smb, Smtp, Ssh, Tls,
 };
 
 use super::{
@@ -93,7 +93,7 @@ const MALFORMED_DNS_TRAILING: TrailingColumns = TrailingColumns {
 };
 const HTTP_TRAILING: TrailingColumns = TrailingColumns {
     first: 39,
-    names: &["file_sha256"],
+    names: &["file_sha256", "omitted_files"],
 };
 const RDP_TRAILING: TrailingColumns = TrailingColumns {
     first: 14,
@@ -123,20 +123,27 @@ const SSH_TRAILING: TrailingColumns = TrailingColumns {
 };
 const DCE_RPC_TRAILING: TrailingColumns = TrailingColumns {
     first: 15,
-    names: &[],
+    names: &[
+        "omitted_contexts",
+        "omitted_requests",
+        "pipe",
+        "session_id",
+        "fid",
+        "server_guid",
+    ],
 };
 // The commands had fewer elements in earlier exports.
 const FTP_TRAILING: TrailingColumns = TrailingColumns {
     first: 15,
-    names: &["commands"],
+    names: &["commands", "part", "logins", "omitted_logins"],
 };
 const MQTT_TRAILING: TrailingColumns = TrailingColumns {
     first: 19,
-    names: &[],
+    names: &["omitted_subscriptions"],
 };
 const LDAP_TRAILING: TrailingColumns = TrailingColumns {
     first: 20,
-    names: &["times"],
+    names: &["times", "omitted_operations"],
 };
 const TLS_TRAILING: TrailingColumns = TrailingColumns {
     first: 34,
@@ -168,11 +175,17 @@ const SMB_TRAILING: TrailingColumns = TrailingColumns {
         "continued",
         "previous_session_id",
         "server_guid",
+        "min_write_offset",
+        "set_file_size",
+        "rename_replaces",
+        "create_options",
+        "file_attributes",
+        "server_flags",
     ],
 };
 const NFS_TRAILING: TrailingColumns = TrailingColumns {
     first: 15,
-    names: &[],
+    names: &["part"],
 };
 const BOOTP_TRAILING: TrailingColumns = TrailingColumns {
     first: 24,
@@ -855,6 +868,8 @@ impl TryFromGigantoRecord for Http {
         let pragma = rec.get(38).context("missing pragma")?.to_string();
         let file_sha256 = parse_comma_separated(rec.get(39).context("missing file_sha256")?)
             .context("invalid file_sha256")?;
+        let omitted_files = parse_decimal::<u64>(rec.get(40).context("missing omitted_files")?)
+            .context("invalid omitted_files")?;
         let origin = HTTP_TRAILING.origin(rec)?;
 
         Ok((
@@ -897,6 +912,7 @@ impl TryFromGigantoRecord for Http {
                 orig_l2_bytes,
                 resp_l2_bytes,
                 file_sha256,
+                omitted_files,
                 origin,
             },
             time,
@@ -1741,6 +1757,18 @@ impl TryFromGigantoRecord for DceRpc {
         };
         let request = parse_comma_separated(rec.get(14).context("missing request")?)
             .context("invalid request")?;
+        let omitted_contexts =
+            parse_decimal::<u64>(rec.get(15).context("missing omitted_contexts")?)
+                .context("invalid omitted_contexts")?;
+        let omitted_requests =
+            parse_decimal::<u64>(rec.get(16).context("missing omitted_requests")?)
+                .context("invalid omitted_requests")?;
+        let pipe = parse_text(rec.get(17).context("missing pipe")?);
+        let session_id = parse_decimal::<u64>(rec.get(18).context("missing session_id")?)
+            .context("invalid session_id")?;
+        let fid = parse_hex_array(rec.get(19).context("missing fid")?).context("invalid fid")?;
+        let server_guid = parse_hex_array(rec.get(20).context("missing server_guid")?)
+            .context("invalid server_guid")?;
         let origin = DCE_RPC_TRAILING.origin(rec)?;
 
         Ok((
@@ -1758,6 +1786,12 @@ impl TryFromGigantoRecord for DceRpc {
                 resp_l2_bytes,
                 context,
                 request,
+                omitted_contexts,
+                omitted_requests,
+                pipe,
+                session_id,
+                fid,
+                server_guid,
                 origin,
             },
             time,
@@ -1854,6 +1888,12 @@ impl TryFromGigantoRecord for Ftp {
 
         let commands = parse_ftp_commands(rec.get(15).context("missing commands")?)
             .context("invalid commands")?;
+        let part =
+            parse_decimal::<u32>(rec.get(16).context("missing part")?).context("invalid part")?;
+        let logins =
+            parse_ftp_logins(rec.get(17).context("missing logins")?).context("invalid logins")?;
+        let omitted_logins = parse_decimal::<u64>(rec.get(18).context("missing omitted_logins")?)
+            .context("invalid omitted_logins")?;
         let origin = FTP_TRAILING.origin(rec)?;
 
         Ok((
@@ -1872,6 +1912,9 @@ impl TryFromGigantoRecord for Ftp {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                part,
+                logins,
+                omitted_logins,
                 origin,
             },
             time,
@@ -1896,6 +1939,33 @@ fn parse_ftp_commands(s: &str) -> Result<Vec<FtpCommand>> {
             parse_ftp_command(command)
                 .with_context(|| format!("command {}", index + 1))
                 .map_err(super::GigantoImportError::from)
+        })
+        .collect()
+}
+
+/// Parses the login attempts written by the current Giganto export.
+fn parse_ftp_logins(s: &str) -> Result<Vec<FtpLogin>> {
+    if s == "-" {
+        return Ok(Vec::new());
+    }
+    s.strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .context("the login list is not enclosed in parentheses")?
+        .split("),(")
+        .map(|login| {
+            let elements: Vec<&str> = login.split(',').collect();
+            let &[time, user, reply_code] = elements.as_slice() else {
+                return Err(giganto_import_error!(
+                    "expected 3 login elements, got {}",
+                    elements.len()
+                ));
+            };
+            Ok(FtpLogin {
+                time: parse_giganto_rfc3339_timestamp_ns(time).context("invalid login time")?,
+                user: unescape_ftp_element(&parse_text(user)).context("invalid login user")?,
+                reply_code: unescape_ftp_element(&parse_text(reply_code))
+                    .context("invalid login reply_code")?,
+            })
         })
         .collect()
 }
@@ -2076,6 +2146,9 @@ impl TryFromGigantoRecord for Mqtt {
         };
         let suback_reason = parse_comma_separated(rec.get(18).context("missing suback_reason")?)
             .context("invalid suback_reason")?;
+        let omitted_subscriptions =
+            parse_decimal::<u64>(rec.get(19).context("missing omitted_subscriptions")?)
+                .context("invalid omitted_subscriptions")?;
         let origin = MQTT_TRAILING.origin(rec)?;
 
         Ok((
@@ -2097,6 +2170,7 @@ impl TryFromGigantoRecord for Mqtt {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                omitted_subscriptions,
                 origin,
             },
             time,
@@ -2235,6 +2309,9 @@ impl TryFromGigantoRecord for Ldap {
             parse_giganto_rfc3339_timestamp_ns,
         )
         .context("invalid times")?;
+        let omitted_operations =
+            parse_decimal::<u64>(rec.get(21).context("missing omitted_operations")?)
+                .context("invalid omitted_operations")?;
         let origin = LDAP_TRAILING.origin(rec)?;
 
         Ok((
@@ -2258,6 +2335,7 @@ impl TryFromGigantoRecord for Ldap {
                 orig_l2_bytes,
                 resp_l2_bytes,
                 times,
+                omitted_operations,
                 origin,
             },
             time,
@@ -2662,6 +2740,22 @@ impl TryFromGigantoRecord for Smb {
                 .context("invalid previous_session_id")?;
         let server_guid = parse_hex_array(rec.get(40).context("missing server_guid")?)
             .context("invalid server_guid")?;
+        let min_write_offset =
+            parse_decimal::<u64>(rec.get(41).context("missing min_write_offset")?)
+                .context("invalid min_write_offset")?;
+        let set_file_size = parse_decimal::<u64>(rec.get(42).context("missing set_file_size")?)
+            .context("invalid set_file_size")?;
+        let rename_replaces = rec
+            .get(43)
+            .context("missing rename_replaces")?
+            .parse::<bool>()
+            .context("invalid rename_replaces")?;
+        let create_options = parse_decimal::<u32>(rec.get(44).context("missing create_options")?)
+            .context("invalid create_options")?;
+        let file_attributes = parse_decimal::<u32>(rec.get(45).context("missing file_attributes")?)
+            .context("invalid file_attributes")?;
+        let server_flags = parse_decimal::<u32>(rec.get(46).context("missing server_flags")?)
+            .context("invalid server_flags")?;
         let origin = SMB_TRAILING.origin(rec)?;
 
         Ok((
@@ -2705,6 +2799,12 @@ impl TryFromGigantoRecord for Smb {
                 continued,
                 previous_session_id,
                 server_guid,
+                min_write_offset,
+                set_file_size,
+                rename_replaces,
+                create_options,
+                file_attributes,
+                server_flags,
                 origin,
             },
             time,
@@ -2804,6 +2904,8 @@ impl TryFromGigantoRecord for Nfs {
         } else {
             return Err(giganto_import_error!("missing write_files"));
         };
+        let part =
+            parse_decimal::<u32>(rec.get(15).context("missing part")?).context("invalid part")?;
         let origin = NFS_TRAILING.origin(rec)?;
 
         Ok((
@@ -2821,6 +2923,7 @@ impl TryFromGigantoRecord for Nfs {
                 resp_pkts,
                 orig_l2_bytes,
                 resp_l2_bytes,
+                part,
                 origin,
             },
             time,

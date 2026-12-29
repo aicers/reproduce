@@ -4,8 +4,8 @@ use std::fmt::{Debug, Display};
 
 use giganto_client::ingest::network::{
     Bootp, CaptureOrigin, Conn, DceRpc, DceRpcContext, Dhcp, Dns, DnsRecordData, DnsResourceRecord,
-    Ftp, FtpCommand, Http, Icmp, Kerberos, Ldap, MalformedDns, Mqtt, Nfs, Ntlm, Radius, Rdp, Smb,
-    Smtp, Ssh, Tls,
+    Ftp, FtpCommand, FtpLogin, Http, Icmp, Kerberos, Ldap, MalformedDns, Mqtt, Nfs, Ntlm, Radius,
+    Rdp, Smb, Smtp, Ssh, Tls,
 };
 
 use super::{GigantoImportResult, TryFromGigantoRecord, tests::stringrecord};
@@ -90,6 +90,17 @@ where
     assert_eq!(&import::<T>(&export_line(record)).unwrap(), record);
 }
 
+/// Refuses the previous export format, including its capture origin columns.
+fn assert_previous_format_refused<T>(record: &T, first: usize, added: usize)
+where
+    T: TryFromGigantoRecord + Display + Debug,
+{
+    let line = export_line(record);
+    let mut columns: Vec<&str> = line.split('\t').collect();
+    columns.drain(first..first + added);
+    assert!(refusal::<T>(&columns.join("\t")).starts_with("missing "));
+}
+
 /// Checks a kind whose lines have `total` columns, the last of which are the
 /// columns `new` and the three of `origin`.
 ///
@@ -108,6 +119,13 @@ fn check_kind<T>(
     assert_eq!(stringrecord(&line).len(), total);
     assert_round_trip(filled);
     assert_round_trip(unknown);
+    // Removing a newly appended column leaves too few columns, even when
+    // the old origin columns are still present.
+    if !new.is_empty() {
+        let mut columns: Vec<&str> = line.split('\t').collect();
+        columns.remove(total - 4);
+        assert!(refusal::<T>(&columns.join("\t")).starts_with("missing "));
+    }
 
     // Each of the three origin values present and absent.
     for present in 0..8_u8 {
@@ -300,6 +318,7 @@ fn http(filenames: &[&str], file_sha256: &[&str]) -> Http {
         accept_language: "en".to_string(),
         pragma: "no-cache".to_string(),
         file_sha256: strings(file_sha256),
+        omitted_files: u64::MAX,
         origin: full_origin(),
     })
 }
@@ -307,13 +326,22 @@ fn http(filenames: &[&str], file_sha256: &[&str]) -> Http {
 #[test]
 fn http_columns() {
     let filled = http(&["a.txt"], &[SHA256]);
+    assert_previous_format_refused(&filled, 40, 1);
+    assert_malformed::<Http>(&export_line(&filled), 40, "omitted_files", &NOT_U64);
     let unknown = Http {
+        omitted_files: 0,
         origin: CaptureOrigin::default(),
         ..http(&["a.txt"], &[""])
     };
-    check_kind(43, &["file_sha256"], &filled, &unknown, |r, origin| {
-        r.origin = origin;
-    });
+    check_kind(
+        44,
+        &["file_sha256", "omitted_files"],
+        &filled,
+        &unknown,
+        |r, origin| {
+            r.origin = origin;
+        },
+    );
 }
 
 #[test]
@@ -531,13 +559,42 @@ fn dce_rpc() {
     let filled = record!(DceRpc {
         context: vec![context.clone(), context],
         request: strings(&["0:0", "1:7"]),
+        omitted_contexts: u64::MAX,
+        omitted_requests: u64::MAX,
+        pipe: r"\\server\pipe".to_string(),
+        session_id: u64::MAX,
+        fid: [0xfe; 16],
+        server_guid: [0xab; 16],
         origin: full_origin(),
     });
+    assert_previous_format_refused(&filled, 15, 6);
+    assert_malformed::<DceRpc>(&export_line(&filled), 15, "omitted_contexts", &NOT_U64);
+    assert_malformed::<DceRpc>(&export_line(&filled), 16, "omitted_requests", &NOT_U64);
+    assert_malformed::<DceRpc>(&export_line(&filled), 18, "session_id", &NOT_U64);
     let unknown = DceRpc {
+        omitted_contexts: 0,
+        omitted_requests: 0,
+        pipe: String::new(),
+        session_id: 0,
+        fid: [0; 16],
+        server_guid: [0; 16],
         origin: CaptureOrigin::default(),
         ..filled.clone()
     };
-    check_kind(18, &[], &filled, &unknown, |r, origin| r.origin = origin);
+    check_kind(
+        24,
+        &[
+            "omitted_contexts",
+            "omitted_requests",
+            "pipe",
+            "session_id",
+            "fid",
+            "server_guid",
+        ],
+        &filled,
+        &unknown,
+        |r, origin| r.origin = origin,
+    );
 }
 
 fn ftp_command() -> FtpCommand {
@@ -563,6 +620,20 @@ fn ftp(commands: Vec<FtpCommand>) -> Ftp {
         user: "user".to_string(),
         password: "password".to_string(),
         commands,
+        part: u32::MAX,
+        logins: vec![
+            FtpLogin {
+                time: START_TIME,
+                user: "a%,(b)".to_string(),
+                reply_code: "230".to_string()
+            },
+            FtpLogin {
+                time: 0,
+                user: String::new(),
+                reply_code: String::new()
+            }
+        ],
+        omitted_logins: u64::MAX,
         origin: full_origin(),
     })
 }
@@ -587,7 +658,13 @@ fn assert_ftp_commands_refused(commands: &str, expected: &str) {
 #[test]
 fn ftp_columns() {
     let filled = ftp(vec![ftp_command(), ftp_command()]);
+    assert_previous_format_refused(&filled, 16, 3);
+    assert_malformed::<Ftp>(&export_line(&filled), 16, "part", &NOT_U32);
+    assert_malformed::<Ftp>(&export_line(&filled), 18, "omitted_logins", &NOT_U64);
     let unknown = Ftp {
+        part: 1,
+        logins: Vec::new(),
+        omitted_logins: 0,
         origin: CaptureOrigin::default(),
         ..ftp(vec![FtpCommand {
             time: 0,
@@ -596,7 +673,13 @@ fn ftp_columns() {
             ..ftp_command()
         }])
     };
-    check_kind(19, &[], &filled, &unknown, |r, origin| r.origin = origin);
+    check_kind(
+        22,
+        &["part", "logins", "omitted_logins"],
+        &filled,
+        &unknown,
+        |r, origin| r.origin = origin,
+    );
     assert_round_trip(&ftp(Vec::new()));
 
     // A line in the previous format, whose commands have ten elements.
@@ -605,7 +688,7 @@ fn ftp_columns() {
         FTP_COMMANDS_COLUMN,
         "(USER,230,User logged in, proceed,false,192.0.2.1,192.0.2.2,20,/,0,1)",
     );
-    assert_eq!(refusal::<Ftp>(&previous), "missing input_port");
+    assert_eq!(refusal::<Ftp>(&previous), "missing part");
 }
 
 #[test]
@@ -822,13 +905,23 @@ fn mqtt() {
         connack_reason: 1,
         subscribe: strings(&["a", "b"]),
         suback_reason: vec![1, 2],
+        omitted_subscriptions: u64::MAX,
         origin: full_origin(),
     });
+    assert_previous_format_refused(&filled, 19, 1);
+    assert_malformed::<Mqtt>(&export_line(&filled), 19, "omitted_subscriptions", &NOT_U64);
     let unknown = Mqtt {
+        omitted_subscriptions: 0,
         origin: CaptureOrigin::default(),
         ..filled.clone()
     };
-    check_kind(22, &[], &filled, &unknown, |r, origin| r.origin = origin);
+    check_kind(
+        23,
+        &["omitted_subscriptions"],
+        &filled,
+        &unknown,
+        |r, origin| r.origin = origin,
+    );
 }
 
 #[test]
@@ -842,16 +935,26 @@ fn ldap() {
         object: strings(&["c", "d"]),
         argument: strings(&["e", "f"]),
         times: vec![START_TIME, 0, -1, 1_000_000_000, i64::MAX, i64::MIN],
+        omitted_operations: u64::MAX,
         origin: full_origin(),
     });
+    assert_previous_format_refused(&filled, 21, 1);
+    assert_malformed::<Ldap>(&export_line(&filled), 21, "omitted_operations", &NOT_U64);
     let unknown = Ldap {
         times: Vec::new(),
+        omitted_operations: 0,
         origin: CaptureOrigin::default(),
         ..filled.clone()
     };
-    check_kind(24, &["times"], &filled, &unknown, |r, origin| {
-        r.origin = origin;
-    });
+    check_kind(
+        25,
+        &["times", "omitted_operations"],
+        &filled,
+        &unknown,
+        |r, origin| {
+            r.origin = origin;
+        },
+    );
     assert_round_trip(&Ldap {
         times: vec![START_TIME],
         ..filled.clone()
@@ -917,7 +1020,7 @@ fn tls() {
     assert_eq!(import::<Tls>(&export_line(&dash)).unwrap().ja4, "");
 }
 
-const SMB_NEW_COLUMNS: [&str; 17] = [
+const SMB_NEW_COLUMNS: [&str; 23] = [
     "dialect",
     "status",
     "session_id",
@@ -935,6 +1038,12 @@ const SMB_NEW_COLUMNS: [&str; 17] = [
     "continued",
     "previous_session_id",
     "server_guid",
+    "min_write_offset",
+    "set_file_size",
+    "rename_replaces",
+    "create_options",
+    "file_attributes",
+    "server_flags",
 ];
 
 fn smb() -> Smb {
@@ -969,6 +1078,12 @@ fn smb() -> Smb {
         continued: true,
         previous_session_id: u64::MAX,
         server_guid: [0xff; 16],
+        min_write_offset: 4096,
+        set_file_size: 8192,
+        rename_replaces: true,
+        create_options: u32::MAX,
+        file_attributes: u32::MAX,
+        server_flags: u32::MAX,
         origin: full_origin(),
     })
 }
@@ -976,6 +1091,13 @@ fn smb() -> Smb {
 #[test]
 fn smb_columns() {
     let filled = smb();
+    assert_previous_format_refused(&filled, 41, 6);
+    assert_malformed::<Smb>(&export_line(&filled), 41, "min_write_offset", &NOT_U64);
+    assert_malformed::<Smb>(&export_line(&filled), 42, "set_file_size", &NOT_U64);
+    assert_malformed::<Smb>(&export_line(&filled), 43, "rename_replaces", &NOT_BOOL);
+    assert_malformed::<Smb>(&export_line(&filled), 44, "create_options", &NOT_U32);
+    assert_malformed::<Smb>(&export_line(&filled), 45, "file_attributes", &NOT_U32);
+    assert_malformed::<Smb>(&export_line(&filled), 46, "server_flags", &NOT_U32);
     let unknown = Smb {
         command: u16::MAX,
         fid: [0; 16],
@@ -996,10 +1118,16 @@ fn smb_columns() {
         continued: false,
         previous_session_id: 0,
         server_guid: [0; 16],
+        min_write_offset: u64::MAX,
+        set_file_size: u64::MAX,
+        rename_replaces: false,
+        create_options: 0,
+        file_attributes: 0,
+        server_flags: 0,
         origin: CaptureOrigin::default(),
         ..filled.clone()
     };
-    check_kind(44, &SMB_NEW_COLUMNS, &filled, &unknown, |r, origin| {
+    check_kind(50, &SMB_NEW_COLUMNS, &filled, &unknown, |r, origin| {
         r.origin = origin;
     });
 
@@ -1025,6 +1153,12 @@ fn smb_columns() {
         (38, "true"),
         (39, "10"),
         (40, guid),
+        (41, "41"),
+        (42, "42"),
+        (43, "true"),
+        (44, "44"),
+        (45, "45"),
+        (46, "46"),
     ] {
         let line = with_column(&unknown_line, index, value);
         assert_eq!(export_line(&import::<Smb>(&line).unwrap()), line);
@@ -1095,13 +1229,19 @@ fn nfs() {
     let filled = record!(Nfs {
         read_files: strings(&["a", "b"]),
         write_files: strings(&["c"]),
+        part: u32::MAX,
         origin: full_origin(),
     });
+    assert_previous_format_refused(&filled, 15, 1);
+    assert_malformed::<Nfs>(&export_line(&filled), 15, "part", &NOT_U32);
     let unknown = Nfs {
+        part: 1,
         origin: CaptureOrigin::default(),
         ..filled.clone()
     };
-    check_kind(18, &[], &filled, &unknown, |r, origin| r.origin = origin);
+    check_kind(19, &["part"], &filled, &unknown, |r, origin| {
+        r.origin = origin;
+    });
 }
 
 #[test]
@@ -1318,4 +1458,33 @@ fn icmp() {
         ..filled.clone()
     };
     check_kind(20, &[], &filled, &unknown, |r, origin| r.origin = origin);
+}
+
+#[test]
+fn ftp_login_text_limits_and_malformed_lists() {
+    let mut record = ftp(Vec::new());
+    record.logins = vec![FtpLogin {
+        time: -1,
+        user: "-%2C,()".to_string(),
+        reply_code: "code%,()".to_string(),
+    }];
+    assert_round_trip(&record);
+    record.logins[0].user = "-".to_string();
+    assert_eq!(
+        import::<Ftp>(&export_line(&record)).unwrap().logins[0].user,
+        ""
+    );
+    assert_malformed::<Ftp>(
+        &export_line(&record),
+        17,
+        "logins",
+        &[
+            "",
+            "()",
+            "(a,b)",
+            "(a,b,c,d)",
+            "(bad,user,230)",
+            "(1970-01-01T00:00:00.000000000+00:00,bad%XX,230)",
+        ],
+    );
 }

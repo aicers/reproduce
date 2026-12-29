@@ -48,7 +48,7 @@ const HTTP_LINE_TO_STATE: &str = "1669773412.241856000	localhost	129.204.40.54	4
 
 #[test]
 fn giganto_http() {
-    let data = format!("{HTTP_LINE_TO_STATE}\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-");
+    let data = format!("{HTTP_LINE_TO_STATE}\t-\t-\t-\t-\t-\t-\t-\t0\t-\t-\t-");
 
     let rec = stringrecord(&data);
 
@@ -66,7 +66,7 @@ fn giganto_http_request_header_columns() {
     let data = format!(
         "{HTTP_LINE_TO_STATE}\tHost,User-Agent,Accept,accept,Cookie,Cookie\t\
          text/html,*/*;q=0.8\tkeep-alive\tgzip, deflate\ten-US,en;q=0.9\tno-cache\t\
-         -\t-\t-\t-"
+         -\t0\t-\t-\t-"
     );
 
     let rec = stringrecord(&data);
@@ -86,7 +86,7 @@ fn giganto_http_request_header_columns() {
 
 #[test]
 fn giganto_http_without_request_header_columns_is_refused() {
-    const COLUMNS: [&str; 10] = [
+    const COLUMNS: [&str; 11] = [
         "request_header_names",
         "accept",
         "connection",
@@ -94,6 +94,7 @@ fn giganto_http_without_request_header_columns_is_refused() {
         "accept_language",
         "pragma",
         "file_sha256",
+        "omitted_files",
         "input_port",
         "channel_vlan",
         "vlan",
@@ -622,7 +623,7 @@ fn giganto_ssh() {
 
 #[test]
 fn giganto_dce_rpc() {
-    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	2021-02-24T01:32:53.991064000+00:00	0	1	0	21515	27889	(0,0883AFE11F5DC91191A408002B14A0FA,3,0,045D888AEB1CC9119FE808002B104860,2,0,0,0),(1,1234567890ABCDEF1234567890ABCDEF,1,2,FEDCBA0987654321FEDCBA0987654321,3,4,5,6)	0:0,1:7	-	-	-";
+    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	2021-02-24T01:32:53.991064000+00:00	0	1	0	21515	27889	(0,0883AFE11F5DC91191A408002B14A0FA,3,0,045D888AEB1CC9119FE808002B104860,2,0,0,0),(1,1234567890ABCDEF1234567890ABCDEF,1,2,FEDCBA0987654321FEDCBA0987654321,3,4,5,6)	0:0,1:7	0	0	-	0	00000000000000000000000000000000	00000000000000000000000000000000	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -631,7 +632,7 @@ fn giganto_dce_rpc() {
 
 #[test]
 fn giganto_ftp() {
-    let data = r"1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	2021-02-24T01:32:53.991064000+00:00	0	1	0	21515	27889	anonymous	ftp@example.com	(EPSV,229,Entering Extended Passive Mode,true,192.168.4.76,196.216.2.24,31746,ftp://192.168.0.7/pub/stats/afrinic/delegated-afrinic-extended-latest.md5,74,226,2021-02-24T01:32:53.991064000+00:00,-,-)	-	-	-";
+    let data = r"1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	2021-02-24T01:32:53.991064000+00:00	0	1	0	21515	27889	anonymous	ftp@example.com	(EPSV,229,Entering Extended Passive Mode,true,192.168.4.76,196.216.2.24,31746,ftp://192.168.0.7/pub/stats/afrinic/delegated-afrinic-extended-latest.md5,74,226,2021-02-24T01:32:53.991064000+00:00,-,-)	1	-	0	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -640,7 +641,7 @@ fn giganto_ftp() {
 
 #[test]
 fn giganto_ftp_reply_230() {
-    let data = r"1614130373.991064000	localhost	192.168.0.111	21	192.168.0.7	49670	6	2021-02-24T01:32:53.991064000+00:00	0	1	0	21515	27889	csanders	echo	(USER,230,User logged in%2C proceed,false,192.168.0.111,192.168.0.7,20,ftp://192.168.0.7/,0,1614130373991064000,2021-02-24T01:32:53.991064000+00:00,-,-)	-	-	-";
+    let data = r"1614130373.991064000	localhost	192.168.0.111	21	192.168.0.7	49670	6	2021-02-24T01:32:53.991064000+00:00	0	1	0	21515	27889	csanders	echo	(USER,230,User logged in%2C proceed,false,192.168.0.111,192.168.0.7,20,ftp://192.168.0.7/,0,1614130373991064000,2021-02-24T01:32:53.991064000+00:00,-,-)	1	-	0	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -650,7 +651,7 @@ fn giganto_ftp_reply_230() {
 
 #[test]
 fn giganto_mqtt() {
-    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	mqtt	3	my_client_id	10	topic1,topic2	10,10,10	-	-	-";
+    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	6	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	mqtt	3	my_client_id	10	topic1,topic2	10,10,10	0	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -659,7 +660,7 @@ fn giganto_mqtt() {
 
 #[test]
 fn giganto_ldap() {
-    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	2	3	opcode	result	diagnostic_mgs	object	argument	-	-	-	-";
+    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	2	3	opcode	result	diagnostic_mgs	object	argument	-	0	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -700,7 +701,7 @@ fn giganto_tls_rfc3339_datetimes() {
 
 #[test]
 fn giganto_smb() {
-    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	0	path	service	file_name	10	20	0000000000000000000000000000001e	10000000	20000000	10000000	20000000	785	0	1	2	-	-	0	0	1	0	0	-	false	false	false	0	00000000000000000000000000000000	-	-	-";
+    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	0	path	service	file_name	10	20	0000000000000000000000000000001e	10000000	20000000	10000000	20000000	785	0	1	2	-	-	0	0	1	0	0	-	false	false	false	0	00000000000000000000000000000000	18446744073709551615	18446744073709551615	false	0	0	0	-	-	-";
 
     let rec = stringrecord(data);
 
@@ -709,7 +710,7 @@ fn giganto_smb() {
 
 #[test]
 fn giganto_nfs() {
-    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	-	-	-	-	-";
+    let data = "1614130373.991064000	localhost	192.168.0.111	58459	192.168.0.7	49670	0	1970-01-01T00:00:00.000000000+00:00	0	1	0	21515	27889	-	-	1	-	-	-";
 
     let rec = stringrecord(data);
 

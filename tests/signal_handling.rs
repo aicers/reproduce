@@ -461,7 +461,8 @@ fn rotate_file(target: &Path, new_contents: &str) -> Result<()> {
 /// 3. Rotate the CA file on disk to PKI v2 and send `SIGHUP`.
 /// 4. Swap the running endpoint's server config to PKI v2 and close the v1
 ///    connection to force the client to reconnect.
-/// 5. Drop an input file so the client tries to send; the broken stream
+/// 5. Wait for the old connection to drain, then drop an input file so the
+///    client tries to send; the broken stream
 ///    returns `WriteError`, triggering `reconnect()` which rebuilds the
 ///    endpoint with the rotated CA material.
 /// 6. Assert that a **second** TLS handshake completes. If `SIGHUP` were
@@ -573,14 +574,27 @@ async fn sighup_reload_uses_rotated_tls_on_next_reconnect() {
     conn_v1.close(0u32.into(), b"server rotating");
     drop(conn_v1);
 
+    // close() returns before the peer receives CONNECTION_CLOSE. If the
+    // small probe is queued first, all its writes can succeed and the
+    // pipeline never attempts the reconnect this test needs. Wait for the
+    // endpoint to finish draining the old connection before publishing it.
+    if timeout(Duration::from_secs(20), endpoint.wait_idle())
+        .await
+        .is_err()
+    {
+        server_task.abort();
+        reap(&mut child);
+        panic!("v1 connection did not drain before publishing the reconnect probe");
+    }
+
     // Give the client something to send so the pipeline attempts a write
     // on the (now broken) v1 stream and then reconnects.
     std::fs::write(input_dir.join("payload.log"), b"reload-probe\n")
         .expect("write probe input file");
 
-    let reload_succeeded = timeout(Duration::from_secs(90), conn_v2_rx).await.is_ok();
+    let reconnected = timeout(Duration::from_secs(90), conn_v2_rx).await;
 
-    if !reload_succeeded {
+    if !matches!(&reconnected, Ok(Ok(_))) {
         server_task.abort();
         send_signal(pid, libc::SIGTERM);
         let _ = wait_for_exit(&mut child, EXIT_WAIT).await;

@@ -37,7 +37,7 @@ pub const CHANNEL_CLOSE_MESSAGE: &[u8; 12] = b"channel done";
 pub const CHANNEL_CLOSE_TIMESTAMP: i64 = -1;
 
 /// Defines the minimum Giganto server version that this client is compatible with.
-pub const REQUIRED_GIGANTO_VERSION: &str = "0.42.0";
+pub const REQUIRED_GIGANTO_VERSION: &str = "0.46.0";
 
 /// Defines the keep-alive and reconnect interval in seconds.
 pub const INTERVAL: u64 = 5;
@@ -1332,7 +1332,7 @@ mod tests {
                 let connection = incoming
                     .await
                     .context("sender handshake connection should complete QUIC setup")?;
-                let err = server_handshake(&connection, "0.0.1")
+                let err = server_handshake(&connection, ">=0.45.0,<0.46.0")
                     .await
                     .expect_err("server should reject an incompatible client version");
                 Ok::<_, anyhow::Error>(err)
@@ -1394,7 +1394,7 @@ mod tests {
             let connection = incoming
                 .await
                 .context("sender reconnect should complete QUIC setup")?;
-            let err = server_handshake(&connection, "0.0.1")
+            let err = server_handshake(&connection, ">=0.45.0,<0.46.0")
                 .await
                 .expect_err("server should reject an incompatible reconnect version");
             Ok::<_, anyhow::Error>(err)
