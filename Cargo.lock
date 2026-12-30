@@ -1744,6 +1744,7 @@ dependencies = [
  "libc",
  "num-traits",
  "num_enum",
+ "oinq",
  "pcap",
  "predicates",
  "quinn",

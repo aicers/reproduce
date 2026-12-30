@@ -15,9 +15,12 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use reproduce::config::remote::RemoteConfig;
-use reproduce::manager::{Client, ConfigRuntime, Manager, TlsError, TlsFiles, TlsMaterial};
+use reproduce::manager::{
+    Client, ConfigRuntime, Manager, REQUEST_DRAIN_TIMEOUT, TlsError, TlsFiles, TlsMaterial,
+};
 use reproduce::reload::ReloadSignal;
 use review_protocol::types::Status;
+use support::raw_manager::{Fetch, Notice, RawManager};
 #[cfg(unix)]
 use support::send_signal;
 use support::{Files, Logs, Mock, Pki, SERVER_NAME, VERSION_REQ, WAIT, wait_until};
@@ -188,6 +191,196 @@ async fn update_config_applies_and_reconnects_ready() -> Result<()> {
     assert_eq!(mock.handshakes(), 2);
 
     client.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_configuration_waits_for_late_notice_answers() -> Result<()> {
+    const CHILD: &str = "REPRODUCE_LATE_NOTICE_TEST";
+    // The in-flight case observes handler entry through tracing before
+    // releasing the fetch. Isolate callsite registration as in the log tests.
+    if std::env::var_os(CHILD).is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "first_configuration_waits_for_late_notice_answers",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .await?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return Ok(());
+    }
+
+    let (logs, _guard) = Logs::capture();
+    for already_fetching in [false, true] {
+        let pki = Pki::new()?;
+        let mock = RawManager::start(&pki)?;
+        let files = Files::new(&pki, &pki.client()?)?;
+        let client = Running::start(mock.addr()?, &files.files)?;
+        let (connection, info) = mock.accept().await?;
+        assert_eq!(info.status, Status::Idle);
+        let initial_fetch = Fetch::accept(&connection).await?;
+        let initial_fetch = if already_fetching {
+            Some(initial_fetch)
+        } else {
+            initial_fetch.respond(None).await?;
+            None
+        };
+
+        let previous = logs
+            .text()
+            .matches("Configuration update requested")
+            .count();
+        let mut notice = Notice::send(&connection).await?;
+        let mut other_notice = Notice::send(&connection).await?;
+        wait_until("both notices are handled while the fetch is held", || {
+            logs.text()
+                .matches("Configuration update requested")
+                .count()
+                == previous + 2
+        })
+        .await;
+        if let Some(fetch) = initial_fetch {
+            fetch.respond(Some(CONFIG)).await?;
+        } else {
+            Fetch::accept(&connection)
+                .await?
+                .respond(Some(CONFIG))
+                .await?;
+        }
+        wait_until("the first configuration is applied", || {
+            client.handoffs().len() == 1
+        })
+        .await;
+
+        // Neither reply has been read, so the old connection must stay open.
+        assert!(timeout(SETTLE, connection.closed()).await.is_err());
+        let mut late = Notice::send(&connection).await?;
+        assert!(
+            timeout(Duration::from_millis(100), late.read_answer())
+                .await
+                .is_err()
+        );
+        late.reset()?;
+        notice.read_answer().await?;
+        notice.finish().await?;
+        // All accepted streams must end, not just the first one.
+        assert!(
+            timeout(Duration::from_millis(100), connection.closed())
+                .await
+                .is_err()
+        );
+        other_notice.read_answer().await?;
+        // Reading alone does not end an open request stream.
+        assert!(
+            timeout(Duration::from_millis(100), connection.closed())
+                .await
+                .is_err()
+        );
+        other_notice.finish().await?;
+        assert_ready_reconnect(&mock, &client).await?;
+        client.stop().await;
+    }
+    Ok(())
+}
+
+struct FirstConfiguration {
+    mock: RawManager,
+    _files: Files,
+    client: Running,
+    connection: quinn::Connection,
+    notice: Notice,
+    released: Instant,
+}
+
+impl FirstConfiguration {
+    async fn start() -> Result<Self> {
+        let pki = Pki::new()?;
+        let mock = RawManager::start(&pki)?;
+        let files = Files::new(&pki, &pki.client()?)?;
+        let client = Running::start(mock.addr()?, &files.files)?;
+        let (connection, info) = mock.accept().await?;
+        assert_eq!(info.status, Status::Idle);
+        Fetch::accept(&connection).await?.respond(None).await?;
+        let notice = Notice::send(&connection).await?;
+        let fetch = Fetch::accept(&connection).await?;
+        let released = Instant::now();
+        fetch.respond(Some(CONFIG)).await?;
+        wait_until("the first configuration is applied", || {
+            client.handoffs().len() == 1
+        })
+        .await;
+        Ok(Self {
+            mock,
+            _files: files,
+            client,
+            connection,
+            notice,
+            released,
+        })
+    }
+}
+
+async fn assert_ready_reconnect(mock: &RawManager, client: &Running) -> Result<()> {
+    let (connection, info) = mock.accept().await?;
+    assert_eq!(info.status, Status::Ready);
+    Fetch::accept(&connection)
+        .await?
+        .respond(Some(CONFIG))
+        .await?;
+    wait_until("the configuration is fetched again with Ready", || {
+        client.handoffs().len() == 2
+    })
+    .await;
+    assert_eq!(client.handoffs(), [parsed(CONFIG), parsed(CONFIG)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unended_notice_bounds_the_reconnect_wait() -> Result<()> {
+    let first = FirstConfiguration::start().await?;
+    assert!(timeout(SETTLE, first.connection.closed()).await.is_err());
+    timeout(
+        REQUEST_DRAIN_TIMEOUT + Duration::from_secs(1),
+        first.connection.closed(),
+    )
+    .await?;
+    assert!(first.released.elapsed() >= REQUEST_DRAIN_TIMEOUT);
+    assert!(first.released.elapsed() < REQUEST_DRAIN_TIMEOUT + Duration::from_secs(1));
+    assert_ready_reconnect(&first.mock, &first.client).await?;
+    first.client.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn broken_connection_ends_the_reconnect_wait() -> Result<()> {
+    let first = FirstConfiguration::start().await?;
+    first
+        .connection
+        .close(1_u32.into(), b"connection broken during reply wait");
+    timeout(SETTLE, assert_ready_reconnect(&first.mock, &first.client)).await??;
+    first.client.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn undeliverable_answer_still_reconnects() -> Result<()> {
+    let first = FirstConfiguration::start().await?;
+    first.notice.reset()?;
+    timeout(SETTLE, assert_ready_reconnect(&first.mock, &first.client)).await??;
+    first.client.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_the_reconnect_wait() -> Result<()> {
+    let first = FirstConfiguration::start().await?;
+    timeout(SETTLE, first.client.stop()).await?;
+    timeout(SETTLE, first.connection.closed()).await?;
     Ok(())
 }
 

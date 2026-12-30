@@ -5,6 +5,10 @@
 #[allow(dead_code)]
 pub mod giganto;
 
+// Only the Manager tests need direct control over request stream lifetimes.
+#[allow(dead_code)]
+pub mod raw_manager;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

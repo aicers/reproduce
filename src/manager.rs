@@ -22,7 +22,7 @@ use review_protocol::session::{
 };
 use review_protocol::types::Status;
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
@@ -31,6 +31,9 @@ use crate::reload::ReloadFlag;
 
 /// How long the client waits after a failed connect before it tries again.
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The maximum wait for accepted requests before reconnecting with `Ready`.
+pub const REQUEST_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The agent name the client reports in the handshake.
 const AGENT_NAME: &str = env!("CARGO_PKG_NAME");
@@ -321,7 +324,8 @@ impl Client {
         let (update, mut updates) = watch::channel(());
         let mut streams = JoinSet::new();
         let (connection, incoming) = connection;
-        streams.spawn(accept_requests(incoming, update.clone()));
+        let (stop_accepting, stopped) = oneshot::channel();
+        streams.spawn(accept_requests(incoming, update.clone(), stopped));
 
         loop {
             // A fetch serves every `update_config` and `SIGHUP` before it
@@ -334,6 +338,16 @@ impl Client {
             let was_idle = applied.is_none();
             apply(&connection, runtime, applied).await;
             if was_idle && applied.is_some() {
+                // Stop admission without draining the protocol lifecycle: its
+                // drain can finish a stream before the peer reads the reply.
+                let _ = stop_accepting.send(());
+                tokio::select! {
+                    _ = streams.join_next() => {}
+                    _ = connection.closed() => {}
+                    () = tokio::time::sleep(REQUEST_DRAIN_TIMEOUT) => {
+                        warn!("Timed out waiting for Central Manager requests before reconnecting");
+                    }
+                }
                 info!("Reconnecting to report the applied configuration");
                 return;
             }
@@ -421,14 +435,25 @@ where
     runtime.apply(config).await;
 }
 
-/// Accepts every stream the manager opens and serves each in its own task,
-/// until the connection is lost.
+/// Accepts streams from the manager and serves each in its own task.
+///
+/// Stops accepting on `stop_accepting` and waits for the accepted streams to
+/// end. A lost connection ends acceptance immediately.
 ///
 /// Dropping the future aborts the tasks serving the streams.
-async fn accept_requests(mut incoming: AgentIncoming, update: watch::Sender<()>) {
+async fn accept_requests(
+    mut incoming: AgentIncoming,
+    update: watch::Sender<()>,
+    mut stop_accepting: oneshot::Receiver<()>,
+) {
     let mut requests = JoinSet::new();
     loop {
-        let stream = match incoming.accept().await {
+        let accepted = tokio::select! {
+            biased;
+            _ = &mut stop_accepting => break,
+            stream = incoming.accept() => stream,
+        };
+        let stream = match accepted {
             Ok(streams) => streams,
             Err(error) => {
                 warn!("Cannot accept a request from the Central Manager: {error}");
@@ -445,6 +470,9 @@ async fn accept_requests(mut incoming: AgentIncoming, update: watch::Sender<()>)
             }
         });
     }
+    // A runner ends at peer EOF, after the peer has read the response and
+    // closed its request direction. A successful write alone is insufficient.
+    while requests.join_next().await.is_some() {}
 }
 
 /// Answers the manager's requests: `update_config` schedules a fetch, and
